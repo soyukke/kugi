@@ -1,4 +1,5 @@
 import kugi::archive;
+import kugi::bytes;
 import kugi::hash;
 import kugi::manifest;
 import kugi::posix;
@@ -18,6 +19,7 @@ pub error Error {
     MissingHome,
     HashMismatch,
     ArchiveFailed,
+    DecompressorNotFound,
     IoFailed,
     OutOfMemory,
 }
@@ -301,11 +303,17 @@ pub fn format_tool_store_key(
     tool: &manifest::ToolSpec,
     url_hint: []u8,
     sha256: []u8,
+    os: []u8,
+    arch: []u8,
     out: &var string::String,
 ) -> mem::Error!void {
     let kind = archive::detect_archive_kind(url_hint, tool.archive);
     if tool.extract == manifest::ExtractMode::All and kind == archive::ArchiveKind::Tar {
         try out.append_bytes(allocator, "tool-all-");
+    } else if kind == archive::ArchiveKind::SingleGz {
+        try out.append_bytes(allocator, "tool-gz-");
+    } else if kind == archive::ArchiveKind::SingleZst {
+        try out.append_bytes(allocator, "tool-zst-");
     } else {
         try out.append_bytes(allocator, "tool-bin-");
     }
@@ -317,13 +325,19 @@ pub fn format_tool_store_key(
     while tool.bins.at(bi) |bspec| {
         var entry = string::new(allocator);
         errdefer entry.deinit(allocator);
-        if kind == archive::ArchiveKind::RawBinary {
+        if kind == archive::ArchiveKind::RawBinary
+            or kind == archive::ArchiveKind::SingleGz
+            or kind == archive::ArchiveKind::SingleZst {
             let db = bspec.dest.as_bytes();
             try entry.append_bytes(allocator, db);
         } else {
             let sb = bspec.source.as_bytes();
+            var expanded_src = string::new(allocator);
+            defer expanded_src.deinit(allocator);
+            try manifest::resolve_tool_bin_source(allocator, tool, sb, os, arch, &var expanded_src);
+            let esb = expanded_src.as_bytes();
             let db = bspec.dest.as_bytes();
-            try entry.append_bytes(allocator, sb);
+            try entry.append_bytes(allocator, esb);
             try entry.append_byte(allocator, cast<u8>(58));
             try entry.append_bytes(allocator, db);
         }
@@ -363,6 +377,19 @@ pub fn format_asset_store_key(
         try out.append_byte(allocator, cast<u8>(45));
         let aname = asset.name.as_bytes();
         let filename = archive::extract_url_filename(url_hint, aname);
+        try hash::sha256_hex_prefix(allocator, filename, 8, out);
+        return;
+    }
+    if kind == archive::ArchiveKind::SingleGz or kind == archive::ArchiveKind::SingleZst {
+        if kind == archive::ArchiveKind::SingleGz {
+            try out.append_bytes(allocator, "asset-gz-");
+        } else {
+            try out.append_bytes(allocator, "asset-zst-");
+        }
+        try append_sha_prefix(allocator, sha256, 16, out);
+        try out.append_byte(allocator, cast<u8>(45));
+        let aname = asset.name.as_bytes();
+        let filename = archive::extract_decompressed_asset_filename(url_hint, kind, aname);
         try hash::sha256_hex_prefix(allocator, filename, 8, out);
         return;
     }
@@ -417,13 +444,15 @@ pub fn publish_verified_file(
     tool: &manifest::ToolSpec,
     url_hint: []u8,
     expected_sha: []u8,
+    os: []u8,
+    arch: []u8,
     part_path: []u8,
     seq: i64,
     out_actual_sha: &var string::String,
 ) -> Error!void {
     var key = string::new(allocator);
     defer key.deinit(allocator);
-    format_tool_store_key(allocator, tool, url_hint, expected_sha, &var key) catch return Error::OutOfMemory;
+    format_tool_store_key(allocator, tool, url_hint, expected_sha, os, arch, &var key) catch return Error::OutOfMemory;
     let kb = key.as_bytes();
 
     let sd = paths.store_dir.as_bytes();
@@ -460,11 +489,14 @@ pub fn publish_verified_file(
     let td = paths.tmp_dir.as_bytes();
     var staged_dir = string::new(allocator);
     defer staged_dir.deinit(allocator);
-    if archive::stage_store_entry(handle, allocator, part_path, url_hint, tool, td, nb, &var staged_dir) {
+    if archive::stage_store_entry(handle, allocator, part_path, url_hint, tool, os, arch, td, nb, &var staged_dir) {
         pub_state = advance_publish(pub_state, PublishEvent::StageOk).state;
-    } else |_| {
+    } else |err| {
         pub_state = advance_publish(pub_state, PublishEvent::StageFail).state;
         let _ = posix::unlink_if_exists(allocator, part_path);
+        if err == archive::Error::DecompressorNotFound {
+            return Error::DecompressorNotFound;
+        }
         return Error::ArchiveFailed;
     }
     let _ = posix::unlink_if_exists(allocator, part_path);
@@ -558,9 +590,12 @@ pub fn publish_verified_asset_file(
     defer staged_dir.deinit(allocator);
     if archive::stage_asset_entry(handle, allocator, part_path, url_hint, asset, td, nb, &var staged_dir) {
         pub_state = advance_publish(pub_state, PublishEvent::StageOk).state;
-    } else |_| {
+    } else |err| {
         pub_state = advance_publish(pub_state, PublishEvent::StageFail).state;
         let _ = posix::unlink_if_exists(allocator, part_path);
+        if err == archive::Error::DecompressorNotFound {
+            return Error::DecompressorNotFound;
+        }
         return Error::ArchiveFailed;
     }
     let _ = posix::unlink_if_exists(allocator, part_path);
@@ -640,6 +675,8 @@ pub fn install_bootstrap_file(
     tool: &manifest::ToolSpec,
     url_hint: []u8,
     expected_sha: []u8,
+    os: []u8,
+    arch: []u8,
     part_path: []u8,
     install_dir: []u8,
     seq: i64,
@@ -667,8 +704,11 @@ pub fn install_bootstrap_file(
     let td = paths.tmp_dir.as_bytes();
     var staged_dir = string::new(allocator);
     defer staged_dir.deinit(allocator);
-    if archive::stage_store_entry(handle, allocator, part_path, url_hint, tool, td, nb, &var staged_dir) {} else |_| {
+    if archive::stage_store_entry(handle, allocator, part_path, url_hint, tool, os, arch, td, nb, &var staged_dir) {} else |err| {
         let _ = posix::unlink_if_exists(allocator, part_path);
+        if err == archive::Error::DecompressorNotFound {
+            return Error::DecompressorNotFound;
+        }
         return Error::ArchiveFailed;
     }
     let _ = posix::unlink_if_exists(allocator, part_path);
@@ -828,6 +868,256 @@ pub fn publish_wrapper_script(
     return;
 }
 
+pub enum StaleBinDecision {
+    Missing,
+    KeepNonSymlink,
+    KeepClaimedByManifest,
+    KeepExternalSymlink,
+    KeepWrapperSymlink,
+    RemoveStaleStoreSymlink,
+}
+
+fn strip_dir_prefix(target: []u8, dir_path: []u8) -> ?[]u8 {
+    let dlen = mem::len(dir_path);
+    let tlen = mem::len(target);
+    if dlen == 0 {
+        return null;
+    }
+    var clean_len = dlen;
+    while clean_len > 1 and dir_path[clean_len - 1] == cast<u8>(47) {
+        clean_len = clean_len - 1;
+    }
+    if tlen <= clean_len + 1 {
+        return null;
+    }
+    if !mem::starts_with(target, dir_path[0..clean_len]) {
+        return null;
+    }
+    if target[clean_len] != cast<u8>(47) {
+        return null;
+    }
+    return target[clean_len + 1..tlen];
+}
+
+fn extract_store_rel(target: []u8, store_dir: []u8, real_store_dir: []u8) -> ?[]u8 {
+    if strip_dir_prefix(target, store_dir) |rel| {
+        return rel;
+    }
+    if mem::len(real_store_dir) > 0 {
+        if strip_dir_prefix(target, real_store_dir) |rel| {
+            return rel;
+        }
+    }
+    return null;
+}
+
+pub fn manifest_claims_global_bin(m: &manifest::Manifest, bin_name: []u8) -> bool {
+    var ti = 0;
+    while m.tools.at(ti) |tool| {
+        if tool.mode == manifest::InstallMode::Store {
+            var bi = 0;
+            while tool.bins.at(bi) |bspec| {
+                let db = bspec.dest.as_bytes();
+                if mem::equal_bytes(db, bin_name) {
+                    return true;
+                }
+                bi = bi + 1;
+            }
+        }
+        ti = ti + 1;
+    }
+    var wi = 0;
+    while m.wrappers.at(wi) |wrapper| {
+        let wn = wrapper.name.as_bytes();
+        if mem::equal_bytes(wn, bin_name) {
+            return true;
+        }
+        wi = wi + 1;
+    }
+    return false;
+}
+
+pub fn classify_global_bin_entry(
+    kind: posix::PathKind,
+    claimed_by_manifest: bool,
+    symlink_target: []u8,
+    store_dir: []u8,
+    real_store_dir: []u8,
+) -> StaleBinDecision {
+    if claimed_by_manifest {
+        return StaleBinDecision::KeepClaimedByManifest;
+    }
+    if kind == posix::PathKind::Missing {
+        return StaleBinDecision::Missing;
+    }
+    if kind != posix::PathKind::Symlink {
+        return StaleBinDecision::KeepNonSymlink;
+    }
+    let rel = extract_store_rel(symlink_target, store_dir, real_store_dir) orelse return StaleBinDecision::KeepExternalSymlink;
+    if mem::starts_with(rel, "wrap-") {
+        return StaleBinDecision::KeepWrapperSymlink;
+    }
+    return StaleBinDecision::RemoveStaleStoreSymlink;
+}
+
+fn inspect_global_bin_decision(
+    handle: Io,
+    allocator: Allocator,
+    paths: &Paths,
+    m: &manifest::Manifest,
+    dest_name: []u8,
+    real_store_dir: []u8,
+) -> Error!StaleBinDecision {
+    let claimed = manifest_claims_global_bin(m, dest_name);
+    if claimed {
+        return StaleBinDecision::KeepClaimedByManifest;
+    }
+    let sd = paths.store_dir.as_bytes();
+    let bd = paths.bin_dir.as_bytes();
+    var linkpath = path::join(allocator, bd, dest_name) catch return Error::OutOfMemory;
+    defer linkpath.deinit(allocator);
+    let lb = linkpath.as_bytes();
+    let kind = posix::inspect_path(handle, allocator, lb) catch return Error::IoFailed;
+    if kind != posix::PathKind::Symlink {
+        return classify_global_bin_entry(kind, false, "", sd, real_store_dir);
+    }
+    var target = string::new(allocator);
+    defer target.deinit(allocator);
+    let ok = posix::read_symlink(allocator, lb, &var target) catch return Error::IoFailed;
+    if !ok {
+        return StaleBinDecision::Missing;
+    }
+    let tb = target.as_bytes();
+    return classify_global_bin_entry(kind, false, tb, sd, real_store_dir);
+}
+
+pub fn cleanup_bootstrap_global_bin_links(
+    handle: Io,
+    allocator: Allocator,
+    paths: &Paths,
+    m: &manifest::Manifest,
+    tool: &manifest::ToolSpec,
+) -> Error!i64 {
+    if tool.mode != manifest::InstallMode::Bootstrap {
+        return 0;
+    }
+    let sd = paths.store_dir.as_bytes();
+    var real_sd = string::new(allocator);
+    defer real_sd.deinit(allocator);
+    if fs::real_path(handle, allocator, sd) |rp| {
+        defer rp.deinit(allocator);
+        let rpb = rp.as_bytes();
+        real_sd.append_bytes(allocator, rpb) catch return Error::OutOfMemory;
+    } else |_| {}
+    let real_sd_b = real_sd.as_bytes();
+
+    let bd = paths.bin_dir.as_bytes();
+    var removed: i64 = 0;
+    var bi = 0;
+    while tool.bins.at(bi) |bspec| {
+        let dest = bspec.dest.as_bytes();
+        let dec = try inspect_global_bin_decision(handle, allocator, paths, m, dest, real_sd_b);
+        if dec == StaleBinDecision::RemoveStaleStoreSymlink {
+            var linkpath = path::join(allocator, bd, dest) catch return Error::OutOfMemory;
+            defer linkpath.deinit(allocator);
+            let lb = linkpath.as_bytes();
+            posix::unlink_if_exists(allocator, lb) catch return Error::IoFailed;
+            removed = removed + 1;
+        }
+        bi = bi + 1;
+    }
+    return removed;
+}
+
+pub fn has_stale_bootstrap_global_bin_link(
+    handle: Io,
+    allocator: Allocator,
+    paths: &Paths,
+    m: &manifest::Manifest,
+    tool: &manifest::ToolSpec,
+) -> Error!bool {
+    if tool.mode != manifest::InstallMode::Bootstrap {
+        return false;
+    }
+    let sd = paths.store_dir.as_bytes();
+    var real_sd = string::new(allocator);
+    defer real_sd.deinit(allocator);
+    if fs::real_path(handle, allocator, sd) |rp| {
+        defer rp.deinit(allocator);
+        let rpb = rp.as_bytes();
+        real_sd.append_bytes(allocator, rpb) catch return Error::OutOfMemory;
+    } else |_| {}
+    let real_sd_b = real_sd.as_bytes();
+
+    var bi = 0;
+    while tool.bins.at(bi) |bspec| {
+        let dest = bspec.dest.as_bytes();
+        let dec = try inspect_global_bin_decision(handle, allocator, paths, m, dest, real_sd_b);
+        if dec == StaleBinDecision::RemoveStaleStoreSymlink {
+            return true;
+        }
+        bi = bi + 1;
+    }
+    return false;
+}
+
+pub fn prune_dangling_store_bin_links(
+    handle: Io,
+    allocator: Allocator,
+    paths: &Paths,
+) -> Error!i64 {
+    let bd = paths.bin_dir.as_bytes();
+    let bkind = posix::inspect_path(handle, allocator, bd) catch return Error::IoFailed;
+    if bkind != posix::PathKind::Dir {
+        return 0;
+    }
+    let sd = paths.store_dir.as_bytes();
+    var real_sd = string::new(allocator);
+    defer real_sd.deinit(allocator);
+    if fs::real_path(handle, allocator, sd) |rp| {
+        defer rp.deinit(allocator);
+        let rpb = rp.as_bytes();
+        real_sd.append_bytes(allocator, rpb) catch return Error::OutOfMemory;
+    } else |_| {}
+    let real_sd_b = real_sd.as_bytes();
+
+    var entries = fs::read_dir(handle, allocator, bd) catch return Error::IoFailed;
+    defer entries.deinit(allocator);
+    var removed: i64 = 0;
+    var i = 0;
+    while entries.at(i) |entry| {
+        let ep = entry.path.as_bytes();
+        let kind = posix::inspect_path(handle, allocator, ep) catch posix::PathKind::Missing;
+        if kind == posix::PathKind::Symlink {
+            var target = string::new(allocator);
+            defer target.deinit(allocator);
+            let ok = posix::read_symlink(allocator, ep, &var target) catch false;
+            if ok {
+                let tb = target.as_bytes();
+                if extract_store_rel(tb, sd, real_sd_b) |rel| {
+                    var key_end = mem::len(rel);
+                    if bytes::index_of_byte(rel, cast<u8>(47), 0) |slash| {
+                        key_end = slash;
+                    }
+                    if key_end > 0 {
+                        let key = rel[0..key_end];
+                        var store_entry = path::join(allocator, sd, key) catch return Error::OutOfMemory;
+                        defer store_entry.deinit(allocator);
+                        let seb = store_entry.as_bytes();
+                        let ekind = posix::inspect_path(handle, allocator, seb) catch posix::PathKind::Missing;
+                        if ekind == posix::PathKind::Missing {
+                            let _ = posix::unlink_if_exists(allocator, ep);
+                            removed = removed + 1;
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return removed;
+}
+
 test "store key deduplication and extract mode isolation" {
     let allocator = mem::page_allocator();
     let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -874,9 +1164,9 @@ test "store key deduplication and extract mode isolation" {
                     defer k1.deinit(allocator);
                     var k2 = string::new(allocator);
                     defer k2.deinit(allocator);
-                    format_tool_store_key(allocator, t0, "https://example.com/rg.tar.gz", sha, &var k0) catch return;
-                    format_tool_store_key(allocator, t1, "https://mirror.example.com/rg.tar.gz", sha, &var k1) catch return;
-                    format_tool_store_key(allocator, t2, "https://example.com/rg.tar.gz", sha, &var k2) catch return;
+                    format_tool_store_key(allocator, t0, "https://example.com/rg.tar.gz", sha, "darwin", "aarch64", &var k0) catch return;
+                    format_tool_store_key(allocator, t1, "https://mirror.example.com/rg.tar.gz", sha, "darwin", "aarch64", &var k1) catch return;
+                    format_tool_store_key(allocator, t2, "https://example.com/rg.tar.gz", sha, "darwin", "aarch64", &var k2) catch return;
                     let k0b = k0.as_bytes();
                     let k1b = k1.as_bytes();
                     let k2b = k2.as_bytes();
@@ -975,7 +1265,7 @@ test "store hash verification publish and bootstrap no-clobber" {
             let _ = posix::write_file_atomic(handle, allocator, bpb, "tampered", "1");
             var actual = string::new(allocator);
             defer actual.deinit(allocator);
-            if publish_verified_file(handle, allocator, &paths, demo, "https://example.com/demo", good_sha_b, bpb, 1, &var actual) {
+            if publish_verified_file(handle, allocator, &paths, demo, "https://example.com/demo", good_sha_b, "darwin", "aarch64", bpb, 1, &var actual) {
                 testing::fail("hash mismatch should have failed");
             } else |_| {}
             if posix::inspect_path(handle, allocator, bpb) |k| {
@@ -988,12 +1278,12 @@ test "store hash verification publish and bootstrap no-clobber" {
             defer good_part.deinit(allocator);
             let gpb = good_part.as_bytes();
             let _ = posix::write_file_atomic(handle, allocator, gpb, payload, "2");
-            if publish_verified_file(handle, allocator, &paths, demo, "https://example.com/demo", good_sha_b, gpb, 2, &var actual) {} else |_| {
+            if publish_verified_file(handle, allocator, &paths, demo, "https://example.com/demo", good_sha_b, "darwin", "aarch64", gpb, 2, &var actual) {} else |_| {
                 testing::fail("publish valid file failed");
             }
             var sk = string::new(allocator);
             defer sk.deinit(allocator);
-            format_tool_store_key(allocator, demo, "https://example.com/demo", good_sha_b, &var sk) catch return;
+            format_tool_store_key(allocator, demo, "https://example.com/demo", good_sha_b, "darwin", "aarch64", &var sk) catch return;
             let skb = sk.as_bytes();
             let sd = paths.store_dir.as_bytes();
             var store_entry = path::join(allocator, sd, skb) catch return;
@@ -1020,7 +1310,7 @@ test "store hash verification publish and bootstrap no-clobber" {
             let _ = posix::write_file_atomic(handle, allocator, p1b, payload, "3");
             var actual = string::new(allocator);
             defer actual.deinit(allocator);
-            if install_bootstrap_file(handle, allocator, &paths, boot, "https://example.com/boot", good_sha_b, p1b, bdb, 3, &var actual) {} else |_| {
+            if install_bootstrap_file(handle, allocator, &paths, boot, "https://example.com/boot", good_sha_b, "darwin", "aarch64", p1b, bdb, 3, &var actual) {} else |_| {
                 testing::fail("initial bootstrap install failed");
             }
             var boot_bin = path::join(allocator, bdb, "boot") catch return;
@@ -1032,7 +1322,7 @@ test "store hash verification publish and bootstrap no-clobber" {
             defer part2.deinit(allocator);
             let p2b = part2.as_bytes();
             let _ = posix::write_file_atomic(handle, allocator, p2b, payload, "5");
-            if install_bootstrap_file(handle, allocator, &paths, boot, "https://example.com/boot", good_sha_b, p2b, bdb, 5, &var actual) {} else |_| {
+            if install_bootstrap_file(handle, allocator, &paths, boot, "https://example.com/boot", good_sha_b, "darwin", "aarch64", p2b, bdb, 5, &var actual) {} else |_| {
                 testing::fail("second bootstrap install failed");
             }
             if fs::read_file(handle, allocator, bbb, mem::Limit::Bytes(1024)) |content| {
@@ -1138,4 +1428,233 @@ test "store publish machine is sound" {
     } else |_| {
         testing::fail("publish_machine_table failed");
     }
+}
+
+test "store keys isolate gz zst and deduplicate expanded bin source templates" {
+    let allocator = mem::page_allocator();
+    let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let doc =
+        \\[tools.raw]
+        \\version = "1.0.0"
+        \\url = "https://example.com/cli.gz"
+        \\archive = "none"
+        \\bin = ["cli"]
+        \\
+        \\[tools.gz]
+        \\version = "1.0.0"
+        \\url = "https://example.com/cli.gz"
+        \\bin = ["cli"]
+        \\
+        \\[tools.zst]
+        \\version = "1.0.0"
+        \\url = "https://example.com/cli.zst"
+        \\bin = ["cli"]
+        \\
+        \\[tools.tmpl]
+        \\version = "1.0.0"
+        \\url = "https://example.com/cli.tar.gz"
+        \\os_map = { darwin = "macos" }
+        \\arch_map = { aarch64 = "arm64" }
+        \\bin = ["cli-{arch}-{os}:cli"]
+        \\
+        \\[tools.literal]
+        \\version = "1.0.0"
+        \\url = "https://example.com/cli.tar.gz"
+        \\bin = ["cli-arm64-macos:cli"]
+        \\
+        \\[assets.agz]
+        \\version = "1.0.0"
+        \\url = "https://example.com/data.bin.gz"
+        \\
+        \\[assets.azst]
+        \\version = "1.0.0"
+        \\url = "https://example.com/data.bin.zst"
+    ;
+    var diag = string::new(allocator);
+    defer diag.deinit(allocator);
+    if manifest::parse(allocator, doc, &var diag) |m| {
+        defer m.deinit(allocator);
+        if m.tools.at(0) |t_raw| {
+            if m.tools.at(1) |t_gz| {
+                if m.tools.at(2) |t_zst| {
+                    var k_raw = string::new(allocator);
+                    defer k_raw.deinit(allocator);
+                    var k_gz = string::new(allocator);
+                    defer k_gz.deinit(allocator);
+                    var k_zst = string::new(allocator);
+                    defer k_zst.deinit(allocator);
+                    format_tool_store_key(allocator, t_raw, "https://example.com/cli.gz", sha, "darwin", "aarch64", &var k_raw) catch return;
+                    format_tool_store_key(allocator, t_gz, "https://example.com/cli.gz", sha, "darwin", "aarch64", &var k_gz) catch return;
+                    format_tool_store_key(allocator, t_zst, "https://example.com/cli.zst", sha, "darwin", "aarch64", &var k_zst) catch return;
+                    let rb = k_raw.as_bytes();
+                    let gb = k_gz.as_bytes();
+                    let zb = k_zst.as_bytes();
+                    testing::expect(mem::starts_with(rb, "tool-bin-0123456789abcdef-"));
+                    testing::expect(mem::starts_with(gb, "tool-gz-0123456789abcdef-"));
+                    testing::expect(mem::starts_with(zb, "tool-zst-0123456789abcdef-"));
+                    testing::expect(!mem::equal_bytes(rb, gb));
+                    testing::expect(!mem::equal_bytes(gb, zb));
+                }
+            }
+        }
+        if m.tools.at(3) |t_tmpl| {
+            if m.tools.at(4) |t_lit| {
+                var k_tmpl = string::new(allocator);
+                defer k_tmpl.deinit(allocator);
+                var k_lit = string::new(allocator);
+                defer k_lit.deinit(allocator);
+                var k_lin = string::new(allocator);
+                defer k_lin.deinit(allocator);
+                format_tool_store_key(allocator, t_tmpl, "https://example.com/cli.tar.gz", sha, "darwin", "aarch64", &var k_tmpl) catch return;
+                format_tool_store_key(allocator, t_lit, "https://example.com/cli.tar.gz", sha, "darwin", "aarch64", &var k_lit) catch return;
+                format_tool_store_key(allocator, t_tmpl, "https://example.com/cli.tar.gz", sha, "linux", "x86_64", &var k_lin) catch return;
+                let tb = k_tmpl.as_bytes();
+                let lb = k_lit.as_bytes();
+                let linb = k_lin.as_bytes();
+                testing::expect_equal<[]u8>(lb, tb);
+                testing::expect(!mem::equal_bytes(tb, linb));
+            }
+        }
+        if m.assets.at(0) |a_gz| {
+            if m.assets.at(1) |a_zst| {
+                var kg = string::new(allocator);
+                defer kg.deinit(allocator);
+                var kz = string::new(allocator);
+                defer kz.deinit(allocator);
+                format_asset_store_key(allocator, a_gz, "https://example.com/data.bin.gz", sha, &var kg) catch return;
+                format_asset_store_key(allocator, a_zst, "https://example.com/data.bin.zst", sha, &var kz) catch return;
+                let kgb = kg.as_bytes();
+                let kzb = kz.as_bytes();
+                testing::expect(mem::starts_with(kgb, "asset-gz-0123456789abcdef-"));
+                testing::expect(mem::starts_with(kzb, "asset-zst-0123456789abcdef-"));
+            }
+        }
+    } else |_| {
+        testing::fail("parse manifest failed");
+    }
+}
+
+test "cleanup_bootstrap_global_bin_links removes only stale store symlinks" {
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    var base = string::new(allocator);
+    defer base.deinit(allocator);
+    let tmp_root = process::env("TMPDIR") orelse "/tmp";
+    base.append_bytes(allocator, tmp_root) catch return;
+    base.append_bytes(allocator, "/kugi-bin-clean-") catch return;
+    fmt::append_i64(allocator, &var base, posix::pid()) catch return;
+    base.append_bytes(allocator, "-") catch return;
+    fmt::append_i64(allocator, &var base, process::unix_millis()) catch return;
+    let base_bytes = base.as_bytes();
+
+    var gm = path::join(allocator, base_bytes, "kugi.toml") catch return;
+    defer gm.deinit(allocator);
+    let gmb = gm.as_bytes();
+    var paths = paths_from_root(allocator, base_bytes, base_bytes, gmb) catch return;
+    defer paths.deinit(allocator);
+    if ensure_layout(handle, allocator, &paths) {} else |_| {
+        testing::fail("ensure_layout failed");
+        return;
+    }
+
+    let sd = paths.store_dir.as_bytes();
+    let bd = paths.bin_dir.as_bytes();
+
+    var stale_target = path::join(allocator, sd, "tool-bin-1111111111111111-aaaaaaaa/bin/agent") catch return;
+    defer stale_target.deinit(allocator);
+    let stb = stale_target.as_bytes();
+    var stale_link = path::join(allocator, bd, "agent") catch return;
+    defer stale_link.deinit(allocator);
+    let slb = stale_link.as_bytes();
+    let _ = posix::create_symlink(allocator, stb, slb);
+
+    var user_file = path::join(allocator, bd, "keepfile") catch return;
+    defer user_file.deinit(allocator);
+    let ufb = user_file.as_bytes();
+    let _ = posix::write_file_atomic(handle, allocator, ufb, "user-script", "1");
+
+    var ext_link = path::join(allocator, bd, "extlink") catch return;
+    defer ext_link.deinit(allocator);
+    let elb = ext_link.as_bytes();
+    let _ = posix::create_symlink(allocator, "/usr/local/bin/extlink", elb);
+
+    var wrap_target = path::join(allocator, sd, "wrap-wtool-111111111111/bin/wtool") catch return;
+    defer wrap_target.deinit(allocator);
+    let wtb = wrap_target.as_bytes();
+    var wrap_link = path::join(allocator, bd, "wtool") catch return;
+    defer wrap_link.deinit(allocator);
+    let wlb = wrap_link.as_bytes();
+    let _ = posix::create_symlink(allocator, wtb, wlb);
+
+    let mdoc =
+        \\[tools.boot]
+        \\version = "1.0.0"
+        \\url = "https://example.com/boot"
+        \\archive = "none"
+        \\mode = "bootstrap"
+        \\install_dir = "~/boot/bin"
+        \\bin = ["agent", "keepfile", "extlink", "wtool"]
+    ;
+    var diag = string::new(allocator);
+    defer diag.deinit(allocator);
+    if manifest::parse(allocator, mdoc, &var diag) |m| {
+        defer m.deinit(allocator);
+        if m.tools.at(0) |boot| {
+            if has_stale_bootstrap_global_bin_link(handle, allocator, &paths, &m, boot) |has_stale| {
+                testing::expect(has_stale);
+            } else |_| {
+                testing::fail("has_stale_bootstrap_global_bin_link failed");
+            }
+            if cleanup_bootstrap_global_bin_links(handle, allocator, &paths, &m, boot) |removed| {
+                testing::expect_equal<i64>(1, removed);
+            } else |_| {
+                testing::fail("cleanup_bootstrap_global_bin_links failed");
+            }
+            if posix::inspect_path(handle, allocator, slb) |k| {
+                testing::expect(k == posix::PathKind::Missing);
+            } else |_| {
+                testing::fail("inspect stale_link failed");
+            }
+            if posix::inspect_path(handle, allocator, ufb) |k| {
+                testing::expect(k == posix::PathKind::File);
+            } else |_| {
+                testing::fail("inspect user_file failed");
+            }
+            if posix::inspect_path(handle, allocator, elb) |k| {
+                testing::expect(k == posix::PathKind::Symlink);
+            } else |_| {
+                testing::fail("inspect ext_link failed");
+            }
+            if posix::inspect_path(handle, allocator, wlb) |k| {
+                testing::expect(k == posix::PathKind::Symlink);
+            } else |_| {
+                testing::fail("inspect wrap_link failed");
+            }
+            if has_stale_bootstrap_global_bin_link(handle, allocator, &paths, &m, boot) |has_stale_after| {
+                testing::expect(!has_stale_after);
+            } else |_| {
+                testing::fail("has_stale_bootstrap_global_bin_link after failed");
+            }
+        }
+    } else |_| {
+        testing::fail("parse manifest failed");
+    }
+
+    if prune_dangling_store_bin_links(handle, allocator, &paths) |pruned| {
+        testing::expect_equal<i64>(1, pruned);
+    } else |_| {
+        testing::fail("prune_dangling_store_bin_links failed");
+    }
+    if posix::inspect_path(handle, allocator, wlb) |k| {
+        testing::expect(k == posix::PathKind::Missing);
+    } else |_| {
+        testing::fail("inspect pruned dangling wrap_link failed");
+    }
+    if posix::inspect_path(handle, allocator, elb) |k| {
+        testing::expect(k == posix::PathKind::Symlink);
+    } else |_| {
+        testing::fail("external symlink must survive prune_dangling_store_bin_links");
+    }
+
+    let _ = posix::remove_tree(handle, allocator, base_bytes);
 }

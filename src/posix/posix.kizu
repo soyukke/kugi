@@ -51,6 +51,7 @@ extern "c" fn utimes(path: ptr<const u8>, times: ?ptr<const u8>) -> i32
 extern "c" fn execvp(file: ptr<const u8>, argv: ptr<const usize>) -> i32
 extern "c" fn pipe(fds: ptr<i32>) -> i32
 extern "c" fn fork() -> i32
+extern "c" fn dup(oldfd: i32) -> i32
 extern "c" fn dup2(oldfd: i32, newfd: i32) -> i32
 extern "c" fn _exit(status: i32) -> void
 extern "c" fn waitpid(pid: i32, status: ptr<i32>, options: i32) -> i32
@@ -694,6 +695,123 @@ pub fn spawn_capture_stdout(
     return cast<i64>(128 + sig);
 }
 
+pub fn spawn_filter_file(
+    allocator: Allocator,
+    args: &array::Array<string::String>,
+    src_path: []u8,
+    dst_path: []u8,
+) -> Error!i64 {
+    if args.len() == 0 {
+        return Error::ExecFailed;
+    }
+    var cstrings = array::new<string::String>(allocator);
+    defer cstrings.deinit(allocator);
+    var i = 0;
+    while args.at(i) |arg| {
+        let ab = arg.as_bytes();
+        let cs = try make_cstr(allocator, ab);
+        cstrings.append(allocator, move cs) catch return Error::OutOfMemory;
+        i = i + 1;
+    }
+    var ptrs = array::new<usize>(allocator);
+    defer ptrs.deinit(allocator);
+    var j = 0;
+    while cstrings.at(j) |cs| {
+        let cb = cs.as_bytes();
+        let addr = unsafe int_from_ptr<usize>(ptr_of(cb));
+        ptrs.append(allocator, addr) catch return Error::OutOfMemory;
+        j = j + 1;
+    }
+    ptrs.append(allocator, cast<usize>(0)) catch return Error::OutOfMemory;
+    let argv_slice = ptrs.as_slice();
+    var devnull = try make_cstr(allocator, "/dev/null");
+    defer devnull.deinit(allocator);
+    let devnull_b = devnull.as_bytes();
+
+    let in_fd = try open_read(allocator, src_path);
+    var out_fd: i32 = -1;
+    if open_write_trunc(allocator, dst_path) |fd| {
+        out_fd = fd;
+    } else |err| {
+        close_fd(in_fd);
+        return err;
+    }
+
+    let child_pid = unsafe fork();
+    if child_pid < 0 {
+        close_fd(in_fd);
+        close_fd(out_fd);
+        let _ = unlink_if_exists(allocator, dst_path);
+        return Error::ExecFailed;
+    }
+    if child_pid == 0 {
+        var src_fd = in_fd;
+        var dst_fd = out_fd;
+        if dst_fd == 0 {
+            let duped = unsafe dup(dst_fd);
+            if duped < 0 {
+                unsafe _exit(126);
+            }
+            close_fd(dst_fd);
+            dst_fd = duped;
+        }
+        if src_fd != 0 {
+            if unsafe dup2(src_fd, 0) < 0 {
+                unsafe _exit(126);
+            }
+            close_fd(src_fd);
+        }
+        if dst_fd != 1 {
+            if unsafe dup2(dst_fd, 1) < 0 {
+                unsafe _exit(126);
+            }
+            close_fd(dst_fd);
+        }
+        let null_fd = unsafe open(ptr_of(devnull_b), o_rdwr());
+        if null_fd >= 0 {
+            if null_fd != 2 {
+                let _ = unsafe dup2(null_fd, 2);
+            }
+            if null_fd > 2 {
+                close_fd(null_fd);
+            }
+        }
+        if cstrings.at(0) |prog| {
+            let pb = prog.as_bytes();
+            let _ = unsafe execvp(ptr_of(pb), ptr_of(argv_slice));
+        }
+        unsafe _exit(127);
+    }
+
+    close_fd(in_fd);
+    close_fd(out_fd);
+
+    var status_buf = [1]i32{};
+    let status_view = status_buf.as_mut_slice();
+    while true {
+        let waited = unsafe waitpid(child_pid, mut_ptr_of(status_view), 0);
+        if waited >= 0 {
+            break;
+        }
+        if last_errno() != 4 {
+            let _ = unlink_if_exists(allocator, dst_path);
+            return Error::IoFailed;
+        }
+    }
+    let raw_status = status_buf[0];
+    let sig = raw_status & 127;
+    var exit_code: i64 = 0;
+    if sig == 0 {
+        exit_code = cast<i64>((raw_status >> 8) & 255);
+    } else {
+        exit_code = cast<i64>(128 + sig);
+    }
+    if exit_code != 0 {
+        let _ = unlink_if_exists(allocator, dst_path);
+    }
+    return exit_code;
+}
+
 pub fn create_dir_all(
     handle: Io,
     allocator: Allocator,
@@ -994,4 +1112,67 @@ test "posix spawn_capture_stdout handles more than 8 arguments and exit codes" {
     } else |_| {
         testing::fail("spawn_capture_stdout false errored");
     }
+}
+
+test "posix spawn_filter_file streams stdin to stdout file and cleans up on error" {
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    var base = string::new(allocator);
+    defer base.deinit(allocator);
+    let tmp_root = process::env("TMPDIR") orelse "/tmp";
+    base.append_bytes(allocator, tmp_root) catch return;
+    base.append_bytes(allocator, "/kugi-filter-test-") catch return;
+    fmt::append_i64(allocator, &var base, pid()) catch return;
+    base.append_bytes(allocator, "-") catch return;
+    fmt::append_i64(allocator, &var base, process::unix_millis()) catch return;
+    let base_bytes = base.as_bytes();
+    if create_dir_all(handle, allocator, base_bytes) {} else |_| {
+        testing::fail("create base failed");
+        return;
+    }
+
+    var src = path::join(allocator, base_bytes, "in.txt") catch return;
+    defer src.deinit(allocator);
+    let sb = src.as_bytes();
+    var dst = path::join(allocator, base_bytes, "out.txt") catch return;
+    defer dst.deinit(allocator);
+    let db = dst.as_bytes();
+    let _ = write_file_atomic(handle, allocator, sb, "hello-filter", "1");
+
+    var cat_args = array::new<string::String>(allocator);
+    defer cat_args.deinit(allocator);
+    let c0 = string::from_bytes(allocator, "cat") catch return;
+    cat_args.append(allocator, move c0) catch return;
+    if spawn_filter_file(allocator, &cat_args, sb, db) |rc| {
+        testing::expect_equal<i64>(0, rc);
+        if fs::read_file(handle, allocator, db, mem::Limit::Bytes(1024)) |content| {
+            defer content.deinit(allocator);
+            let cb = content.as_bytes();
+            testing::expect_equal<[]u8>("hello-filter", cb);
+        } else |_| {
+            testing::fail("read filtered output failed");
+        }
+    } else |_| {
+        testing::fail("spawn_filter_file cat failed");
+    }
+
+    var bad_dst = path::join(allocator, base_bytes, "bad.txt") catch return;
+    defer bad_dst.deinit(allocator);
+    let bdb = bad_dst.as_bytes();
+    var fail_args = array::new<string::String>(allocator);
+    defer fail_args.deinit(allocator);
+    let f0 = string::from_bytes(allocator, "false") catch return;
+    fail_args.append(allocator, move f0) catch return;
+    if spawn_filter_file(allocator, &fail_args, sb, bdb) |rc| {
+        testing::expect(rc != 0);
+        if inspect_path(handle, allocator, bdb) |k| {
+            testing::expect(k == PathKind::Missing);
+        } else |_| {
+            testing::fail("inspect bad_dst failed");
+        }
+    } else |_| {
+        testing::fail("spawn_filter_file false errored");
+    }
+
+    let _ = remove_tree(handle, allocator, base_bytes);
 }

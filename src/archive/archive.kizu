@@ -15,6 +15,7 @@ import std::testing;
 pub error Error {
     PathTraversal,
     ArchiveInvalid,
+    DecompressorNotFound,
     BinaryNotFound,
     IoFailed,
     OutOfMemory,
@@ -23,6 +24,8 @@ pub error Error {
 pub enum ArchiveKind {
     Tar,
     RawBinary,
+    SingleGz,
+    SingleZst,
 }
 
 fn strip_url_query_fragment(url: []u8) -> []u8 {
@@ -44,6 +47,12 @@ pub fn detect_archive_kind(url_or_path: []u8, mode: manifest::ArchiveMode) -> Ar
     if mode == manifest::ArchiveMode::None {
         return ArchiveKind::RawBinary;
     }
+    if mode == manifest::ArchiveMode::Gz {
+        return ArchiveKind::SingleGz;
+    }
+    if mode == manifest::ArchiveMode::Zst {
+        return ArchiveKind::SingleZst;
+    }
     let clean = strip_url_query_fragment(url_or_path);
     if bytes::ends_with(clean, ".tar.gz")
         or bytes::ends_with(clean, ".tgz")
@@ -51,11 +60,96 @@ pub fn detect_archive_kind(url_or_path: []u8, mode: manifest::ArchiveMode) -> Ar
         or bytes::ends_with(clean, ".txz")
         or bytes::ends_with(clean, ".tar.bz2")
         or bytes::ends_with(clean, ".tbz2")
+        or bytes::ends_with(clean, ".tar.zst")
+        or bytes::ends_with(clean, ".tzst")
         or bytes::ends_with(clean, ".tar")
         or bytes::ends_with(clean, ".zip") {
         return ArchiveKind::Tar;
     }
+    if bytes::ends_with(clean, ".gz") {
+        return ArchiveKind::SingleGz;
+    }
+    if bytes::ends_with(clean, ".zst") {
+        return ArchiveKind::SingleZst;
+    }
     return ArchiveKind::RawBinary;
+}
+
+pub fn extract_decompressed_asset_filename(
+    url_hint: []u8,
+    kind: ArchiveKind,
+    fallback_name: []u8,
+) -> []u8 {
+    let base = extract_url_filename(url_hint, fallback_name);
+    if kind == ArchiveKind::SingleGz and bytes::ends_with(base, ".gz") {
+        let stripped = base[0..mem::len(base) - 3];
+        if bytes::is_safe_name(stripped) {
+            return stripped;
+        }
+        return fallback_name;
+    }
+    if kind == ArchiveKind::SingleZst and bytes::ends_with(base, ".zst") {
+        let stripped = base[0..mem::len(base) - 4];
+        if bytes::is_safe_name(stripped) {
+            return stripped;
+        }
+        return fallback_name;
+    }
+    return base;
+}
+
+pub fn decompress_single_file(
+    allocator: Allocator,
+    kind: ArchiveKind,
+    src_path: []u8,
+    dst_path: []u8,
+) -> Error!void {
+    if kind == ArchiveKind::SingleGz {
+        var args = array::new<string::String>(allocator);
+        defer args.deinit(allocator);
+        let a0 = string::from_bytes(allocator, "gzip") catch return Error::OutOfMemory;
+        args.append(allocator, move a0) catch return Error::OutOfMemory;
+        let a1 = string::from_bytes(allocator, "-dc") catch return Error::OutOfMemory;
+        args.append(allocator, move a1) catch return Error::OutOfMemory;
+        let rc = posix::spawn_filter_file(allocator, &args, src_path, dst_path) catch return Error::IoFailed;
+        if rc == 127 {
+            return Error::DecompressorNotFound;
+        }
+        if rc != 0 {
+            return Error::ArchiveInvalid;
+        }
+        return;
+    }
+    if kind == ArchiveKind::SingleZst {
+        var args = array::new<string::String>(allocator);
+        defer args.deinit(allocator);
+        let a0 = string::from_bytes(allocator, "zstd") catch return Error::OutOfMemory;
+        args.append(allocator, move a0) catch return Error::OutOfMemory;
+        let a1 = string::from_bytes(allocator, "-dc") catch return Error::OutOfMemory;
+        args.append(allocator, move a1) catch return Error::OutOfMemory;
+        let rc = posix::spawn_filter_file(allocator, &args, src_path, dst_path) catch return Error::IoFailed;
+        if rc == 0 {
+            return;
+        }
+        if rc == 127 {
+            var fallback = array::new<string::String>(allocator);
+            defer fallback.deinit(allocator);
+            let f0 = string::from_bytes(allocator, "unzstd") catch return Error::OutOfMemory;
+            fallback.append(allocator, move f0) catch return Error::OutOfMemory;
+            let f1 = string::from_bytes(allocator, "-c") catch return Error::OutOfMemory;
+            fallback.append(allocator, move f1) catch return Error::OutOfMemory;
+            let rc2 = posix::spawn_filter_file(allocator, &fallback, src_path, dst_path) catch return Error::IoFailed;
+            if rc2 == 0 {
+                return;
+            }
+            if rc2 == 127 {
+                return Error::DecompressorNotFound;
+            }
+            return Error::ArchiveInvalid;
+        }
+        return Error::ArchiveInvalid;
+    }
+    return Error::ArchiveInvalid;
 }
 
 fn parent_depth(rel_entry: []u8) -> i64 {
@@ -582,16 +676,23 @@ pub fn stage_asset_entry(
     let fdb = final_dir.as_bytes();
 
     let kind = detect_archive_kind(url_hint, asset.archive);
-    if kind == ArchiveKind::RawBinary {
+    if kind == ArchiveKind::RawBinary or kind == ArchiveKind::SingleGz or kind == ArchiveKind::SingleZst {
         posix::create_dir_all(handle, allocator, fdb) catch return Error::IoFailed;
         let aname = asset.name.as_bytes();
-        let filename = extract_url_filename(url_hint, aname);
+        let filename = extract_decompressed_asset_filename(url_hint, kind, aname);
         var dst = path::join(allocator, fdb, filename) catch return Error::OutOfMemory;
         defer dst.deinit(allocator);
         let dst_bytes = dst.as_bytes();
-        if posix::copy_file_streaming(allocator, part_path, dst_bytes) {} else |_| {
-            let _ = posix::remove_tree(handle, allocator, fdb);
-            return Error::IoFailed;
+        if kind == ArchiveKind::RawBinary {
+            if posix::copy_file_streaming(allocator, part_path, dst_bytes) {} else |_| {
+                let _ = posix::remove_tree(handle, allocator, fdb);
+                return Error::IoFailed;
+            }
+        } else {
+            if decompress_single_file(allocator, kind, part_path, dst_bytes) {} else |err| {
+                let _ = posix::remove_tree(handle, allocator, fdb);
+                return err;
+            }
         }
         out_final_dir.append_bytes(allocator, fdb) catch return Error::OutOfMemory;
         return;
@@ -625,6 +726,8 @@ pub fn stage_store_entry(
     part_path: []u8,
     url_hint: []u8,
     tool: &manifest::ToolSpec,
+    os: []u8,
+    arch: []u8,
     tmp_dir: []u8,
     nonce: []u8,
     out_final_dir: &var string::String,
@@ -641,17 +744,33 @@ pub fn stage_store_entry(
     let fbb = final_bin.as_bytes();
 
     let kind = detect_archive_kind(url_hint, tool.archive);
-    if kind == ArchiveKind::RawBinary {
+    if kind == ArchiveKind::RawBinary or kind == ArchiveKind::SingleGz or kind == ArchiveKind::SingleZst {
         posix::create_dir_all(handle, allocator, fbb) catch return Error::IoFailed;
+        var first_dst = string::new(allocator);
+        defer first_dst.deinit(allocator);
         var bi = 0;
         while tool.bins.at(bi) |bspec| {
             let dest_name = bspec.dest.as_bytes();
             var dst = path::join(allocator, fbb, dest_name) catch return Error::OutOfMemory;
             defer dst.deinit(allocator);
             let dst_bytes = dst.as_bytes();
-            if posix::copy_file_streaming(allocator, part_path, dst_bytes) {} else |_| {
-                let _ = posix::remove_tree(handle, allocator, fdb);
-                return Error::IoFailed;
+            if kind == ArchiveKind::RawBinary {
+                if posix::copy_file_streaming(allocator, part_path, dst_bytes) {} else |_| {
+                    let _ = posix::remove_tree(handle, allocator, fdb);
+                    return Error::IoFailed;
+                }
+            } else if bi == 0 {
+                if decompress_single_file(allocator, kind, part_path, dst_bytes) {} else |err| {
+                    let _ = posix::remove_tree(handle, allocator, fdb);
+                    return err;
+                }
+                first_dst.append_bytes(allocator, dst_bytes) catch return Error::OutOfMemory;
+            } else {
+                let first_b = first_dst.as_bytes();
+                if posix::copy_file_streaming(allocator, first_b, dst_bytes) {} else |_| {
+                    let _ = posix::remove_tree(handle, allocator, fdb);
+                    return Error::IoFailed;
+                }
             }
             if posix::set_executable(allocator, dst_bytes) {} else |_| {
                 let _ = posix::remove_tree(handle, allocator, fdb);
@@ -682,7 +801,11 @@ pub fn stage_store_entry(
         }
         var bi = 0;
         while tool.bins.at(bi) |bspec| {
-            let src_spec = bspec.source.as_bytes();
+            let raw_src = bspec.source.as_bytes();
+            var expanded_src = string::new(allocator);
+            defer expanded_src.deinit(allocator);
+            manifest::resolve_tool_bin_source(allocator, tool, raw_src, os, arch, &var expanded_src) catch return Error::OutOfMemory;
+            let src_spec = expanded_src.as_bytes();
             let dest_name = bspec.dest.as_bytes();
             var rel = string::new(allocator);
             defer rel.deinit(allocator);
@@ -739,7 +862,11 @@ pub fn stage_store_entry(
     }
     var bi = 0;
     while tool.bins.at(bi) |bspec| {
-        let src_spec = bspec.source.as_bytes();
+        let raw_src = bspec.source.as_bytes();
+        var expanded_src = string::new(allocator);
+        defer expanded_src.deinit(allocator);
+        manifest::resolve_tool_bin_source(allocator, tool, raw_src, os, arch, &var expanded_src) catch return Error::OutOfMemory;
+        let src_spec = expanded_src.as_bytes();
         let dest_name = bspec.dest.as_bytes();
         var rel = string::new(allocator);
         defer rel.deinit(allocator);
@@ -807,9 +934,20 @@ pub fn stage_store_entry(
 
 test "archive kind detection and link depth safety" {
     testing::expect(detect_archive_kind("https://example.com/a.tar.gz?token=1", manifest::ArchiveMode::Auto) == ArchiveKind::Tar);
+    testing::expect(detect_archive_kind("https://example.com/a.tar.zst", manifest::ArchiveMode::Auto) == ArchiveKind::Tar);
+    testing::expect(detect_archive_kind("https://example.com/a.tzst", manifest::ArchiveMode::Auto) == ArchiveKind::Tar);
     testing::expect(detect_archive_kind("https://example.com/a.zip", manifest::ArchiveMode::Auto) == ArchiveKind::Tar);
+    testing::expect(detect_archive_kind("https://example.com/my-cli-1.0.0-macos-aarch64.gz?dl=1", manifest::ArchiveMode::Auto) == ArchiveKind::SingleGz);
+    testing::expect(detect_archive_kind("https://example.com/my-cli-1.0.0-macos-aarch64.zst#frag", manifest::ArchiveMode::Auto) == ArchiveKind::SingleZst);
+    testing::expect(detect_archive_kind("https://example.com/download/123", manifest::ArchiveMode::Gz) == ArchiveKind::SingleGz);
+    testing::expect(detect_archive_kind("https://example.com/download/123", manifest::ArchiveMode::Zst) == ArchiveKind::SingleZst);
     testing::expect(detect_archive_kind("https://example.com/a.tar.gz", manifest::ArchiveMode::None) == ArchiveKind::RawBinary);
+    testing::expect(detect_archive_kind("https://example.com/a.gz", manifest::ArchiveMode::None) == ArchiveKind::RawBinary);
+    testing::expect(detect_archive_kind("https://example.com/a.zst", manifest::ArchiveMode::None) == ArchiveKind::RawBinary);
     testing::expect(detect_archive_kind("https://example.com/mytool", manifest::ArchiveMode::Auto) == ArchiveKind::RawBinary);
+    testing::expect_equal<[]u8>("dict-1.0.0.dat", extract_decompressed_asset_filename("https://example.com/dict-1.0.0.dat.gz?v=1", ArchiveKind::SingleGz, "fallback"));
+    testing::expect_equal<[]u8>("dict-1.0.0.dat", extract_decompressed_asset_filename("https://example.com/dict-1.0.0.dat.zst", ArchiveKind::SingleZst, "fallback"));
+    testing::expect_equal<[]u8>("fallback", extract_decompressed_asset_filename("https://example.com/.gz", ArchiveKind::SingleGz, "fallback"));
 
     testing::expect(target_stays_inside(1, "bin/rg"));
     testing::expect(target_stays_inside(1, "../bin/rg"));
@@ -905,7 +1043,7 @@ test "archive extraction rejects traversal and strips bins" {
         if m.tools.at(0) |t_bin| {
             var out_dir = string::new(allocator);
             defer out_dir.deinit(allocator);
-            if stage_store_entry(handle, allocator, gb, "good.tar.gz", t_bin, base_bytes, "1", &var out_dir) {
+            if stage_store_entry(handle, allocator, gb, "good.tar.gz", t_bin, "darwin", "aarch64", base_bytes, "1", &var out_dir) {
                 let odb = out_dir.as_bytes();
                 var bin_file = path::join(allocator, odb, "bin/mybin") catch return;
                 defer bin_file.deinit(allocator);
@@ -930,7 +1068,7 @@ test "archive extraction rejects traversal and strips bins" {
         if m.tools.at(1) |t_all| {
             var out_dir = string::new(allocator);
             defer out_dir.deinit(allocator);
-            if stage_store_entry(handle, allocator, gb, "good.tar.gz", t_all, base_bytes, "2", &var out_dir) {
+            if stage_store_entry(handle, allocator, gb, "good.tar.gz", t_all, "darwin", "aarch64", base_bytes, "2", &var out_dir) {
                 let odb = out_dir.as_bytes();
                 var bin_link = path::join(allocator, odb, "bin/mybin") catch return;
                 defer bin_link.deinit(allocator);
@@ -1066,7 +1204,7 @@ test "archive extract all unwrap and symlink binaries" {
         if m.tools.at(0) |t_all| {
             var out_dir = string::new(allocator);
             defer out_dir.deinit(allocator);
-            if stage_store_entry(handle, allocator, nlb, "nodelike.tar.gz", t_all, base_bytes, "10", &var out_dir) {
+            if stage_store_entry(handle, allocator, nlb, "nodelike.tar.gz", t_all, "darwin", "aarch64", base_bytes, "10", &var out_dir) {
                 let odb = out_dir.as_bytes();
                 var wrapped = path::join(allocator, odb, "node-v24") catch return;
                 defer wrapped.deinit(allocator);
@@ -1111,7 +1249,7 @@ test "archive extract all unwrap and symlink binaries" {
         if m.tools.at(1) |t_bin| {
             var out_dir = string::new(allocator);
             defer out_dir.deinit(allocator);
-            if stage_store_entry(handle, allocator, nlb, "nodelike.tar.gz", t_bin, base_bytes, "11", &var out_dir) {
+            if stage_store_entry(handle, allocator, nlb, "nodelike.tar.gz", t_bin, "darwin", "aarch64", base_bytes, "11", &var out_dir) {
                 let odb = out_dir.as_bytes();
                 var npm_path = path::join(allocator, odb, "bin/npm") catch return;
                 defer npm_path.deinit(allocator);
@@ -1135,7 +1273,7 @@ test "archive extract all unwrap and symlink binaries" {
         if m.tools.at(2) |t_esc| {
             var out_dir = string::new(allocator);
             defer out_dir.deinit(allocator);
-            if stage_store_entry(handle, allocator, etb, "unwrap_escape.tar.gz", t_esc, base_bytes, "12", &var out_dir) {
+            if stage_store_entry(handle, allocator, etb, "unwrap_escape.tar.gz", t_esc, "darwin", "aarch64", base_bytes, "12", &var out_dir) {
                 testing::fail("symlink escaping after unwrap must be rejected");
             } else |_| {}
         }
@@ -1257,6 +1395,199 @@ test "asset staging single file unwrap true and unwrap false" {
                 }
             } else |_| {
                 testing::fail("stage single-file asset failed");
+            }
+        }
+    } else |_| {
+        testing::fail("manifest parse failed");
+    }
+
+    let _ = posix::remove_tree(handle, allocator, base_bytes);
+}
+
+test "single gz decompression and templated bin source staging" {
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    var base = string::new(allocator);
+    defer base.deinit(allocator);
+    let tmp_root = process::env("TMPDIR") orelse "/tmp";
+    base.append_bytes(allocator, tmp_root) catch return;
+    base.append_bytes(allocator, "/kugi-gz-tmpl-") catch return;
+    fmt::append_i64(allocator, &var base, posix::pid()) catch return;
+    base.append_bytes(allocator, "-") catch return;
+    fmt::append_i64(allocator, &var base, process::unix_millis()) catch return;
+    let base_bytes = base.as_bytes();
+    if posix::create_dir_all(handle, allocator, base_bytes) {} else |_| {
+        testing::fail("create base failed");
+        return;
+    }
+
+    let py_code =
+        \\import gzip, io, os, sys, tarfile
+        \\base = sys.argv[1]
+        \\with gzip.open(os.path.join(base, "my-cli.part"), "wb") as f:
+        \\    f.write(b"#!/bin/sh\necho gz-ok\n")
+        \\with open(os.path.join(base, "corrupt.part"), "wb") as f:
+        \\    f.write(b"not-a-gzip-stream")
+        \\with tarfile.open(os.path.join(base, "multi.tar.gz"), "w:gz") as tf:
+        \\    for name, body in [
+        \\        ("pkg/my-cli-arm64-macos-1.2.3", b"#!/bin/sh\necho macos-arm64\n"),
+        \\        ("pkg/my-cli-amd64-linux-1.2.3", b"#!/bin/sh\necho linux-amd64\n"),
+        \\    ]:
+        \\        ti = tarfile.TarInfo(name)
+        \\        ti.size = len(body)
+        \\        ti.mode = 0o755
+        \\        tf.addfile(ti, io.BytesIO(body))
+    ;
+    let rc = process::spawn_wait8(4, "python3", "-c", py_code, base_bytes, "", "", "", "") catch -1;
+    testing::expect_equal<i64>(0, rc);
+
+    var gz_part = path::join(allocator, base_bytes, "my-cli.part") catch return;
+    defer gz_part.deinit(allocator);
+    let gpb = gz_part.as_bytes();
+
+    var bad_part = path::join(allocator, base_bytes, "corrupt.part") catch return;
+    defer bad_part.deinit(allocator);
+    let bpb = bad_part.as_bytes();
+
+    var multi_tar = path::join(allocator, base_bytes, "multi.tar.gz") catch return;
+    defer multi_tar.deinit(allocator);
+    let mtb = multi_tar.as_bytes();
+
+    let mdoc =
+        \\[tools.gzauto]
+        \\version = "1.0.0"
+        \\url = "https://example.com/my-cli-1.0.0-macos-aarch64.gz"
+        \\bin = ["my-cli", "my-cli-alias"]
+        \\
+        \\[tools.gzexplicit]
+        \\version = "1.0.0"
+        \\url = "https://example.com/raw-endpoint"
+        \\archive = "gz"
+        \\bin = ["exp-cli"]
+        \\
+        \\[tools.tmpl]
+        \\version = "1.2.3"
+        \\url = "https://example.com/multi.tar.gz"
+        \\os_map = { darwin = "macos", linux = "linux" }
+        \\arch_map = { aarch64 = "arm64", x86_64 = "amd64" }
+        \\bin = ["my-cli-{arch}-{os}-{version}:my-cli"]
+        \\
+        \\[assets.gzasset]
+        \\version = "1.0.0"
+        \\url = "https://example.com/data/payload.sh.gz"
+    ;
+    var diag = string::new(allocator);
+    defer diag.deinit(allocator);
+    if manifest::parse(allocator, mdoc, &var diag) |m| {
+        defer m.deinit(allocator);
+        if m.tools.at(0) |t_gz| {
+            var out_dir = string::new(allocator);
+            defer out_dir.deinit(allocator);
+            if stage_store_entry(handle, allocator, gpb, "https://example.com/my-cli-1.0.0-macos-aarch64.gz", t_gz, "darwin", "aarch64", base_bytes, "gz1", &var out_dir) {
+                let odb = out_dir.as_bytes();
+                var bin1 = path::join(allocator, odb, "bin/my-cli") catch return;
+                defer bin1.deinit(allocator);
+                let b1b = bin1.as_bytes();
+                var bin2 = path::join(allocator, odb, "bin/my-cli-alias") catch return;
+                defer bin2.deinit(allocator);
+                let b2b = bin2.as_bytes();
+                if fs::read_file(handle, allocator, b1b, mem::Limit::Bytes(1024)) |content| {
+                    defer content.deinit(allocator);
+                    let cb = content.as_bytes();
+                    testing::expect(bytes::contains_bytes(cb, "gz-ok"));
+                } else |_| {
+                    testing::fail("read decompressed bin1 failed");
+                }
+                if fs::read_file(handle, allocator, b2b, mem::Limit::Bytes(1024)) |content| {
+                    defer content.deinit(allocator);
+                    let cb = content.as_bytes();
+                    testing::expect(bytes::contains_bytes(cb, "gz-ok"));
+                } else |_| {
+                    testing::fail("read decompressed bin2 failed");
+                }
+            } else |_| {
+                testing::fail("stage gzauto failed");
+            }
+        }
+        if m.tools.at(1) |t_exp| {
+            var out_dir = string::new(allocator);
+            defer out_dir.deinit(allocator);
+            if stage_store_entry(handle, allocator, gpb, "https://example.com/raw-endpoint", t_exp, "darwin", "aarch64", base_bytes, "gz2", &var out_dir) {
+                let odb = out_dir.as_bytes();
+                var bin1 = path::join(allocator, odb, "bin/exp-cli") catch return;
+                defer bin1.deinit(allocator);
+                let b1b = bin1.as_bytes();
+                if fs::read_file(handle, allocator, b1b, mem::Limit::Bytes(1024)) |content| {
+                    defer content.deinit(allocator);
+                    let cb = content.as_bytes();
+                    testing::expect(bytes::contains_bytes(cb, "gz-ok"));
+                } else |_| {
+                    testing::fail("read explicit gz bin failed");
+                }
+            } else |_| {
+                testing::fail("stage gzexplicit failed");
+            }
+
+            var bad_dir = string::new(allocator);
+            defer bad_dir.deinit(allocator);
+            if stage_store_entry(handle, allocator, bpb, "https://example.com/raw-endpoint", t_exp, "darwin", "aarch64", base_bytes, "gzbad", &var bad_dir) {
+                testing::fail("corrupt gz must fail staging");
+            } else |_| {}
+        }
+        if m.tools.at(2) |t_tmpl| {
+            var out_mac = string::new(allocator);
+            defer out_mac.deinit(allocator);
+            if stage_store_entry(handle, allocator, mtb, "https://example.com/multi.tar.gz", t_tmpl, "darwin", "aarch64", base_bytes, "tm1", &var out_mac) {
+                let odb = out_mac.as_bytes();
+                var bin1 = path::join(allocator, odb, "bin/my-cli") catch return;
+                defer bin1.deinit(allocator);
+                let b1b = bin1.as_bytes();
+                if fs::read_file(handle, allocator, b1b, mem::Limit::Bytes(1024)) |content| {
+                    defer content.deinit(allocator);
+                    let cb = content.as_bytes();
+                    testing::expect(bytes::contains_bytes(cb, "macos-arm64"));
+                } else |_| {
+                    testing::fail("read macos templated bin failed");
+                }
+            } else |_| {
+                testing::fail("stage templated bin macos failed");
+            }
+
+            var out_lin = string::new(allocator);
+            defer out_lin.deinit(allocator);
+            if stage_store_entry(handle, allocator, mtb, "https://example.com/multi.tar.gz", t_tmpl, "linux", "x86_64", base_bytes, "tm2", &var out_lin) {
+                let odb = out_lin.as_bytes();
+                var bin1 = path::join(allocator, odb, "bin/my-cli") catch return;
+                defer bin1.deinit(allocator);
+                let b1b = bin1.as_bytes();
+                if fs::read_file(handle, allocator, b1b, mem::Limit::Bytes(1024)) |content| {
+                    defer content.deinit(allocator);
+                    let cb = content.as_bytes();
+                    testing::expect(bytes::contains_bytes(cb, "linux-amd64"));
+                } else |_| {
+                    testing::fail("read linux templated bin failed");
+                }
+            } else |_| {
+                testing::fail("stage templated bin linux failed");
+            }
+        }
+        if m.assets.at(0) |a_gz| {
+            var out_asset = string::new(allocator);
+            defer out_asset.deinit(allocator);
+            if stage_asset_entry(handle, allocator, gpb, "https://example.com/data/payload.sh.gz", a_gz, base_bytes, "gza", &var out_asset) {
+                let odb = out_asset.as_bytes();
+                var fpath = path::join(allocator, odb, "payload.sh") catch return;
+                defer fpath.deinit(allocator);
+                let fpb = fpath.as_bytes();
+                if fs::read_file(handle, allocator, fpb, mem::Limit::Bytes(1024)) |content| {
+                    defer content.deinit(allocator);
+                    let cb = content.as_bytes();
+                    testing::expect(bytes::contains_bytes(cb, "gz-ok"));
+                } else |_| {
+                    testing::fail("read decompressed asset failed");
+                }
+            } else |_| {
+                testing::fail("stage gzasset failed");
             }
         }
     } else |_| {

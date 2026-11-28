@@ -26,6 +26,8 @@ pub enum InstallMode {
 pub enum ArchiveMode {
     Auto,
     None,
+    Gz,
+    Zst,
 }
 
 pub struct BinSpec {
@@ -1306,8 +1308,12 @@ fn parse_tool_field(
             tool.archive = ArchiveMode::Auto;
         } else if mem::equal_bytes(vb, "none") {
             tool.archive = ArchiveMode::None;
+        } else if mem::equal_bytes(vb, "gz") {
+            tool.archive = ArchiveMode::Gz;
+        } else if mem::equal_bytes(vb, "zst") {
+            tool.archive = ArchiveMode::Zst;
         } else {
-            set_diag(allocator, diag, field_line, "archive must be 'auto' or 'none'");
+            set_diag(allocator, diag, field_line, "archive must be 'auto', 'none', 'gz', or 'zst'");
             return Error::Validation;
         }
         return;
@@ -1416,8 +1422,12 @@ fn parse_asset_field(
             asset.archive = ArchiveMode::Auto;
         } else if mem::equal_bytes(vb, "none") {
             asset.archive = ArchiveMode::None;
+        } else if mem::equal_bytes(vb, "gz") {
+            asset.archive = ArchiveMode::Gz;
+        } else if mem::equal_bytes(vb, "zst") {
+            asset.archive = ArchiveMode::Zst;
         } else {
-            set_diag(allocator, diag, field_line, "archive must be 'auto' or 'none'");
+            set_diag(allocator, diag, field_line, "archive must be 'auto', 'none', 'gz', or 'zst'");
             return Error::Validation;
         }
         asset.has_archive = true;
@@ -1838,6 +1848,38 @@ fn resolve_source_url(
     try out.append_bytes(allocator, "/");
     try out.append_bytes(allocator, ab);
     return;
+}
+
+pub fn resolve_tool_bin_source(
+    allocator: Allocator,
+    tool: &ToolSpec,
+    raw_source: []u8,
+    os: []u8,
+    arch: []u8,
+    out: &var string::String,
+) -> mem::Error!void {
+    var mapped_os = string::new(allocator);
+    defer mapped_os.deinit(allocator);
+    if tool.os_map.at(os) |found| {
+        let fb = found.as_bytes();
+        try mapped_os.append_bytes(allocator, fb);
+    } else {
+        try mapped_os.append_bytes(allocator, os);
+    }
+
+    var mapped_arch = string::new(allocator);
+    defer mapped_arch.deinit(allocator);
+    if tool.arch_map.at(arch) |found| {
+        let fb = found.as_bytes();
+        try mapped_arch.append_bytes(allocator, fb);
+    } else {
+        try mapped_arch.append_bytes(allocator, arch);
+    }
+
+    let ver = tool.version.as_bytes();
+    let mos = mapped_os.as_bytes();
+    let march = mapped_arch.as_bytes();
+    return expand_template(allocator, raw_source, ver, mos, march, out);
 }
 
 pub fn resolve_tool_url(
@@ -2372,5 +2414,93 @@ test "parse wrappers and env_prepend sections and validate rejections" {
     if parse(allocator, bad_env_name, &var diag) |bad| {
         bad.deinit(allocator);
         testing::fail("invalid env variable name must be rejected");
+    } else |_| {}
+}
+
+test "parse gz zst archive modes and expand bin source templates" {
+    let allocator = mem::page_allocator();
+    var diag = string::new(allocator);
+    defer diag.deinit(allocator);
+
+    let doc =
+        \\[tools.gzcli]
+        \\version = "1.2.3"
+        \\url = "https://example.com/my-cli-{version}-{os}-{arch}.gz"
+        \\archive = "gz"
+        \\os_map = { darwin = "macos", linux = "linux" }
+        \\arch_map = { aarch64 = "arm64", x86_64 = "amd64" }
+        \\bin = ["my-cli-{arch}-{os}-{version}:my-cli"]
+        \\
+        \\[tools.zstcli]
+        \\version = "2.0.0"
+        \\url = "https://example.com/other-{version}.zst"
+        \\archive = "zst"
+        \\bin = ["other"]
+        \\
+        \\[assets.gzdata]
+        \\version = "1.0.0"
+        \\url = "https://example.com/data.bin.gz"
+        \\archive = "gz"
+        \\
+        \\[assets.zstdata]
+        \\version = "1.0.0"
+        \\url = "https://example.com/data.bin.zst"
+        \\archive = "zst"
+    ;
+    if parse(allocator, doc, &var diag) |m| {
+        defer m.deinit(allocator);
+        if m.tools.at(0) |t0| {
+            testing::expect(t0.archive == ArchiveMode::Gz);
+            if t0.bins.at(0) |bs| {
+                let raw_src = bs.source.as_bytes();
+                let dst = bs.dest.as_bytes();
+                testing::expect_equal<[]u8>("my-cli", dst);
+                var mac_src = string::new(allocator);
+                defer mac_src.deinit(allocator);
+                resolve_tool_bin_source(allocator, t0, raw_src, "darwin", "aarch64", &var mac_src) catch return;
+                let mb = mac_src.as_bytes();
+                testing::expect_equal<[]u8>("my-cli-arm64-macos-1.2.3", mb);
+
+                var lin_src = string::new(allocator);
+                defer lin_src.deinit(allocator);
+                resolve_tool_bin_source(allocator, t0, raw_src, "linux", "x86_64", &var lin_src) catch return;
+                let lb = lin_src.as_bytes();
+                testing::expect_equal<[]u8>("my-cli-amd64-linux-1.2.3", lb);
+            } else {
+                testing::fail("missing gzcli bin");
+            }
+        } else {
+            testing::fail("missing gzcli");
+        }
+        if m.tools.at(1) |t1| {
+            testing::expect(t1.archive == ArchiveMode::Zst);
+        } else {
+            testing::fail("missing zstcli");
+        }
+        if m.assets.at(0) |a0| {
+            testing::expect(a0.archive == ArchiveMode::Gz);
+        } else {
+            testing::fail("missing gzdata");
+        }
+        if m.assets.at(1) |a1| {
+            testing::expect(a1.archive == ArchiveMode::Zst);
+        } else {
+            testing::fail("missing zstdata");
+        }
+    } else |_| {
+        let msg = diag.as_bytes();
+        testing::fail(msg);
+    }
+
+    let bad_archive =
+        \\[tools.bad]
+        \\version = "1.0.0"
+        \\url = "https://example.com/bad.lz4"
+        \\archive = "lz4"
+        \\bin = ["bad"]
+    ;
+    if parse(allocator, bad_archive, &var diag) |bad| {
+        bad.deinit(allocator);
+        testing::fail("unsupported archive mode must be rejected");
     } else |_| {}
 }

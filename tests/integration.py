@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end integration tests for kugi using a local loopback mock HTTP server."""
 
+import gzip
 import hashlib
 import http.server
 import io
@@ -1592,6 +1593,283 @@ LIB_PATHS = "{{manifest_dir}}/lib:{{manifest_dir}}/ext"
         direct_run2 = subprocess.run([glob_wrap_link, "after", "gc"], env=wrap_env, capture_output=True, text=True)
         assert_eq(0, direct_run2.returncode, direct_run2.stderr)
         assert_eq("npm-tgz-ok|global||no|after|gc", direct_run2.stdout)
+
+        # 17. Store -> bootstrap migration auto-cleans stale KUGI_HOME/bin/ symlinks
+        mig_root = os.path.join(root, "mig_env")
+        mig_home = os.path.join(mig_root, "home")
+        mig_kugi_home = os.path.join(mig_root, "kugi_home")
+        mig_xdg = os.path.join(mig_root, "xdg_config")
+        mig_global_dir = os.path.join(mig_xdg, "kugi")
+        mig_empty = os.path.join(mig_root, "empty")
+        os.makedirs(mig_home)
+        os.makedirs(mig_global_dir)
+        os.makedirs(mig_empty)
+        mig_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": mig_home,
+            "KUGI_HOME": mig_kugi_home,
+            "XDG_CONFIG_HOME": mig_xdg,
+            "TMPDIR": base_env["TMPDIR"],
+        }
+
+        mig_v1_bin = b"#!/bin/sh\necho mig-store-v1\n"
+        mig_v2_bin = b"#!/bin/sh\necho mig-boot-v2\n"
+        keep_bin = b"#!/bin/sh\necho keep-store-ok\n"
+        reg.put("/downloads/migtool-1.0.0", mig_v1_bin)
+        reg.put("/downloads/migtool-2.0.0", mig_v2_bin)
+        reg.put("/downloads/keepstore-1.0.0", keep_bin)
+        mig_v1_sha = hashlib.sha256(mig_v1_bin).hexdigest()
+        mig_v2_sha = hashlib.sha256(mig_v2_bin).hexdigest()
+        keep_sha = hashlib.sha256(keep_bin).hexdigest()
+
+        mig_manifest = os.path.join(mig_global_dir, "kugi.toml")
+        with open(mig_manifest, "w", encoding="utf-8") as f:
+            f.write(
+                f'[tools.migtool]\nversion = "1.0.0"\nurl = "{base_url}/downloads/migtool-1.0.0"\n'
+                f'archive = "none"\nbin = ["migtool"]\nsha256 = "{mig_v1_sha}"\n\n'
+                f'[tools.keepstore]\nversion = "1.0.0"\nurl = "{base_url}/downloads/keepstore-1.0.0"\n'
+                f'archive = "none"\nbin = ["keepstore"]\nsha256 = "{keep_sha}"\n'
+            )
+
+        r = run_kugi(kugi_bin, ["sync"], mig_env, cwd=mig_empty)
+        assert_eq(0, r.returncode, f"mig initial store sync failed: {r.stderr}")
+        mig_bin_link = os.path.join(mig_kugi_home, "bin", "migtool")
+        keep_bin_link = os.path.join(mig_kugi_home, "bin", "keepstore")
+        assert_true(os.path.islink(mig_bin_link), "initial store bin symlink missing")
+        assert_true(os.path.islink(keep_bin_link), "keepstore bin symlink missing")
+        old_mig_target = os.readlink(mig_bin_link)
+
+        # Place user-owned file and external symlink in KUGI_HOME/bin to verify cleanup safety
+        user_owned_bin = os.path.join(mig_kugi_home, "bin", "userfile")
+        with open(user_owned_bin, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\necho user-owned\n")
+        ext_target = os.path.join(mig_home, "custom-ext")
+        with open(ext_target, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\necho ext-owned\n")
+        ext_bin_link = os.path.join(mig_kugi_home, "bin", "extlink")
+        os.symlink(ext_target, ext_bin_link)
+
+        # Switch migtool from store mode to bootstrap mode (also referencing userfile/extlink to prove safety)
+        with open(mig_manifest, "w", encoding="utf-8") as f:
+            f.write(
+                f'[tools.migtool]\nversion = "2.0.0"\nurl = "{base_url}/downloads/migtool-2.0.0"\n'
+                f'archive = "none"\nmode = "bootstrap"\ninstall_dir = "~/.migboot/bin"\n'
+                f'bin = ["migtool", "userfile", "extlink"]\nsha256 = "{mig_v2_sha}"\n\n'
+                f'[tools.keepstore]\nversion = "1.0.0"\nurl = "{base_url}/downloads/keepstore-1.0.0"\n'
+                f'archive = "none"\nbin = ["keepstore"]\nsha256 = "{keep_sha}"\n'
+            )
+
+        # Status before sync warns read-only about stale shared bin symlink
+        r = run_kugi(kugi_bin, ["status"], mig_env, cwd=mig_empty)
+        assert_eq(0, r.returncode, f"mig status before sync failed: {r.stderr}")
+        assert_true("stale shared bin symlink" in r.stderr, f"expected stale symlink warning, got: {r.stderr}")
+        assert_true(os.path.islink(mig_bin_link), "status must be read-only")
+
+        # Sync installs bootstrap binary and removes stale store symlink without touching safe files
+        r = run_kugi(kugi_bin, ["sync"], mig_env, cwd=mig_empty)
+        assert_eq(0, r.returncode, f"mig bootstrap sync failed: {r.stderr}")
+        assert_true(not os.path.lexists(mig_bin_link), "stale KUGI_HOME/bin/migtool symlink must be removed")
+        assert_true(os.path.isfile(os.path.join(mig_home, ".migboot", "bin", "migtool")), "bootstrap binary missing")
+        assert_true(os.path.islink(keep_bin_link), "store-mode keepstore symlink must remain")
+        assert_true(os.path.isfile(user_owned_bin) and not os.path.islink(user_owned_bin), "user regular file must remain")
+        assert_true(os.path.islink(ext_bin_link) and os.readlink(ext_bin_link) == ext_target, "external symlink must remain")
+
+        # Even if bootstrap binary is already present, sync removes any leftover stale store symlink with 0 downloads
+        os.symlink(old_mig_target, mig_bin_link)
+        reg.reset_counts()
+        r = run_kugi(kugi_bin, ["sync"], mig_env, cwd=mig_empty)
+        assert_eq(0, r.returncode, f"mig idempotent sync failed: {r.stderr}")
+        assert_eq(0, reg.count("/downloads/migtool-2.0.0"), "existing bootstrap binary must not be re-downloaded")
+        assert_true(not os.path.lexists(mig_bin_link), "stale symlink must be cleaned even when bootstrap already present")
+
+        # `kugi gc` also cleans stale bootstrap/dangling store symlinks while keeping external/live links
+        os.symlink(old_mig_target, mig_bin_link)
+        r = run_kugi(kugi_bin, ["gc"], mig_env, cwd=mig_empty)
+        assert_eq(0, r.returncode, f"mig gc failed: {r.stderr}")
+        assert_true(not os.path.lexists(mig_bin_link), "gc must clean stale/dangling store bin symlink")
+        assert_true(os.path.islink(keep_bin_link), "gc must keep live store bin symlink")
+        assert_true(os.path.islink(ext_bin_link), "gc must keep external bin symlink")
+
+        # 18. Single-file .gz and .zst compressed binaries (auto-detect + explicit archive mode + assets)
+        comp_root = os.path.join(root, "comp_env")
+        comp_home = os.path.join(comp_root, "home")
+        comp_kugi_home = os.path.join(comp_root, "kugi_home")
+        comp_xdg = os.path.join(comp_root, "xdg_config")
+        comp_proj = os.path.join(comp_root, "proj")
+        os.makedirs(comp_home)
+        os.makedirs(comp_xdg)
+        os.makedirs(comp_proj)
+        comp_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": comp_home,
+            "KUGI_HOME": comp_kugi_home,
+            "XDG_CONFIG_HOME": comp_xdg,
+            "TMPDIR": base_env["TMPDIR"],
+        }
+
+        gz_bin_raw = b"#!/bin/sh\necho single-gz-ok\n"
+        gz_bin_compressed = gzip.compress(gz_bin_raw)
+        gz_boot_raw = b"#!/bin/sh\necho single-gz-boot-ok\n"
+        gz_boot_compressed = gzip.compress(gz_boot_raw)
+        gz_asset_raw = b"decompressed-asset-body\n"
+        gz_asset_compressed = gzip.compress(gz_asset_raw)
+        reg.put("/downloads/gzcli-1.0.0-host.gz", gz_bin_compressed)
+        reg.put("/downloads/gzcli-noext", gz_bin_compressed)
+        reg.put("/downloads/gzboot-1.0.0.gz", gz_boot_compressed)
+        reg.put("/downloads/gzdata-1.0.0.dat.gz", gz_asset_compressed)
+        reg.put("/downloads/corrupt-1.0.0.gz", b"not-valid-gzip-bytes")
+
+        zst_bin_raw = b"#!/bin/sh\necho single-zst-ok\n"
+        real_zstd = shutil.which("zstd")
+        if real_zstd is not None:
+            zst_proc = subprocess.run([real_zstd, "-c"], input=zst_bin_raw, capture_output=True, check=True)
+            zst_bin_compressed = zst_proc.stdout
+            zst_env = dict(comp_env)
+        else:
+            shim_dir = os.path.join(comp_root, "zst_shim_bin")
+            os.makedirs(shim_dir)
+            zst_shim = os.path.join(shim_dir, "zstd")
+            with open(zst_shim, "w", encoding="utf-8") as f:
+                f.write(
+                    '#!/bin/sh\n'
+                    'if [ "$1" != "-dc" ]; then exit 2; fi\n'
+                    'exec python3 -c "import gzip, sys; data = sys.stdin.buffer.read(); '
+                    'assert data.startswith(b\'ZSTTEST:\'); '
+                    'sys.stdout.buffer.write(gzip.decompress(data[8:]))"\n'
+                )
+            os.chmod(zst_shim, 0o755)
+            zst_bin_compressed = b"ZSTTEST:" + gzip.compress(zst_bin_raw)
+            zst_env = dict(comp_env)
+            zst_env["PATH"] = shim_dir + os.pathsep + comp_env["PATH"]
+        reg.put("/downloads/zstcli-1.0.0-host.zst", zst_bin_compressed)
+        reg.put("/downloads/zstcli-noext", zst_bin_compressed)
+
+        with open(os.path.join(comp_proj, "kugi.toml"), "w", encoding="utf-8") as f:
+            f.write(
+                f'[tools.gzauto]\nversion = "1.0.0"\nurl = "{base_url}/downloads/gzcli-{{version}}-host.gz"\n'
+                f'bin = ["gzauto"]\n\n'
+                f'[tools.gzexp]\nversion = "1.0.0"\nurl = "{base_url}/downloads/gzcli-noext"\n'
+                f'archive = "gz"\nbin = ["gzexp"]\n\n'
+                f'[tools.gzboot]\nversion = "1.0.0"\nurl = "{base_url}/downloads/gzboot-{{version}}.gz"\n'
+                f'mode = "bootstrap"\ninstall_dir = "~/.gzboot/bin"\nbin = ["gzboot"]\n\n'
+                f'[tools.zstauto]\nversion = "1.0.0"\nurl = "{base_url}/downloads/zstcli-{{version}}-host.zst"\n'
+                f'bin = ["zstauto"]\n\n'
+                f'[tools.zstexp]\nversion = "1.0.0"\nurl = "{base_url}/downloads/zstcli-noext"\n'
+                f'archive = "zst"\nbin = ["zstexp"]\n\n'
+                f'[assets.gzdata]\nversion = "1.0.0"\nurl = "{base_url}/downloads/gzdata-{{version}}.dat.gz"\n\n'
+                f'[env]\nGZ_DATA_FILE = "{{asset.gzdata}}/gzdata-1.0.0.dat"\n'
+            )
+
+        r = run_kugi(kugi_bin, ["lock", "--sync"], zst_env, cwd=comp_proj)
+        assert_eq(0, r.returncode, f"compressed single-file lock --sync failed: {r.stderr}")
+        assert_eq([], os.listdir(os.path.join(comp_kugi_home, "tmp")), "tmp clean after compressed sync")
+        r = run_kugi(
+            kugi_bin,
+            [
+                "exec",
+                "--",
+                "sh",
+                "-c",
+                'printf "%s|%s|%s|%s|%s|%s" "$(gzauto)" "$(gzexp)" "$(gzboot)" "$(zstauto)" "$(zstexp)" "$(cat "$GZ_DATA_FILE")"',
+            ],
+            zst_env,
+            cwd=comp_proj,
+        )
+        assert_eq(0, r.returncode, f"compressed exec failed: {r.stderr}")
+        assert_eq(
+            "single-gz-ok|single-gz-ok|single-gz-boot-ok|single-zst-ok|single-zst-ok|decompressed-asset-body",
+            r.stdout,
+            "compressed single-file outputs mismatch",
+        )
+        comp_store_entries = os.listdir(os.path.join(comp_kugi_home, "store"))
+        assert_true(any(e.startswith("tool-gz-") for e in comp_store_entries), comp_store_entries)
+        assert_true(any(e.startswith("tool-zst-") for e in comp_store_entries), comp_store_entries)
+        assert_true(any(e.startswith("asset-gz-") for e in comp_store_entries), comp_store_entries)
+
+        # Corrupt .gz must fail cleanly and leave tmp empty
+        corrupt_dir = os.path.join(comp_root, "corrupt_gz")
+        os.makedirs(corrupt_dir)
+        corrupt_sha = hashlib.sha256(b"not-valid-gzip-bytes").hexdigest()
+        with open(os.path.join(corrupt_dir, "kugi.toml"), "w", encoding="utf-8") as f:
+            f.write(
+                f'[tools.badgz]\nversion = "1.0.0"\nurl = "{base_url}/downloads/corrupt-1.0.0.gz"\n'
+                f'bin = ["badgz"]\nsha256 = "{corrupt_sha}"\n'
+            )
+        r = run_kugi(kugi_bin, ["sync"], zst_env, cwd=corrupt_dir)
+        assert_eq(1, r.returncode, "corrupt .gz must fail sync")
+        assert_eq([], os.listdir(os.path.join(comp_kugi_home, "tmp")), "tmp clean after corrupt .gz")
+
+        # 19. Templated `bin` source names ({arch}/{os}/{version} with arch_map/os_map)
+        tmpl_root = os.path.join(root, "tmpl_env")
+        tmpl_home = os.path.join(tmpl_root, "home")
+        tmpl_kugi_home = os.path.join(tmpl_root, "kugi_home")
+        tmpl_xdg = os.path.join(tmpl_root, "xdg_config")
+        tmpl_proj = os.path.join(tmpl_root, "proj")
+        tmpl_lit_proj = os.path.join(tmpl_root, "lit_proj")
+        os.makedirs(tmpl_home)
+        os.makedirs(tmpl_xdg)
+        os.makedirs(tmpl_proj)
+        os.makedirs(tmpl_lit_proj)
+        tmpl_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": tmpl_home,
+            "KUGI_HOME": tmpl_kugi_home,
+            "XDG_CONFIG_HOME": tmpl_xdg,
+            "TMPDIR": base_env["TMPDIR"],
+        }
+
+        mapped_os = "macos" if host_os == "darwin" else "linux"
+        mapped_arch = "arm64" if host_arch == "aarch64" else "amd64"
+        tmpl_tar = make_tar_gz([
+            {"name": "bundle-1.2.3/my-cli-arm64-macos-1.2.3", "data": b"#!/bin/sh\necho bin-arm64-macos-1.2.3\n"},
+            {"name": "bundle-1.2.3/my-cli-amd64-macos-1.2.3", "data": b"#!/bin/sh\necho bin-amd64-macos-1.2.3\n"},
+            {"name": "bundle-1.2.3/my-cli-arm64-linux-1.2.3", "data": b"#!/bin/sh\necho bin-arm64-linux-1.2.3\n"},
+            {"name": "bundle-1.2.3/my-cli-amd64-linux-1.2.3", "data": b"#!/bin/sh\necho bin-amd64-linux-1.2.3\n"},
+            {"name": "bundle-1.2.3/lib/tag.txt", "data": b"sibling-ok\n", "mode": 0o644},
+        ])
+        reg.put("/downloads/tmpl-bundle-1.2.3.tar.gz", tmpl_tar)
+        tmpl_sha = hashlib.sha256(tmpl_tar).hexdigest()
+
+        with open(os.path.join(tmpl_proj, "kugi.toml"), "w", encoding="utf-8") as f:
+            f.write(
+                f'[tools.mycli]\nversion = "1.2.3"\nurl = "{base_url}/downloads/tmpl-bundle-{{version}}.tar.gz"\n'
+                f'os_map = {{ darwin = "macos", linux = "linux" }}\n'
+                f'arch_map = {{ aarch64 = "arm64", x86_64 = "amd64" }}\n'
+                f'bin = ["my-cli-{{arch}}-{{os}}-{{version}}:my-cli"]\n\n'
+                f'[tools.mycli_all]\nversion = "1.2.3"\nurl = "{base_url}/downloads/tmpl-bundle-{{version}}.tar.gz"\n'
+                f'extract = "all"\n'
+                f'os_map = {{ darwin = "macos", linux = "linux" }}\n'
+                f'arch_map = {{ aarch64 = "arm64", x86_64 = "amd64" }}\n'
+                f'bin = ["my-cli-{{arch}}-{{os}}-{{version}}:my-cli-all"]\n\n'
+                f'[tools.mycli_boot]\nversion = "1.2.3"\nurl = "{base_url}/downloads/tmpl-bundle-{{version}}.tar.gz"\n'
+                f'mode = "bootstrap"\ninstall_dir = "~/.tmpl-boot/bin"\n'
+                f'os_map = {{ darwin = "macos", linux = "linux" }}\n'
+                f'arch_map = {{ aarch64 = "arm64", x86_64 = "amd64" }}\n'
+                f'bin = ["my-cli-{{arch}}-{{os}}-{{version}}:my-cli-boot"]\n'
+            )
+
+        r = run_kugi(kugi_bin, ["lock", "--sync"], tmpl_env, cwd=tmpl_proj)
+        assert_eq(0, r.returncode, f"templated bin lock --sync failed: {r.stderr}")
+        expected_out = f"bin-{mapped_arch}-{mapped_os}-1.2.3"
+        r = run_kugi(
+            kugi_bin,
+            ["exec", "--", "sh", "-c", 'printf "%s|%s|%s" "$(my-cli)" "$(my-cli-all)" "$(my-cli-boot)"'],
+            tmpl_env,
+            cwd=tmpl_proj,
+        )
+        assert_eq(0, r.returncode, f"templated bin exec failed: {r.stderr}")
+        assert_eq(f"{expected_out}|{expected_out}|{expected_out}", r.stdout, "templated bin outputs mismatch")
+
+        # Literal bin source matching the expanded template deduplicates onto the exact same store entry
+        with open(os.path.join(tmpl_lit_proj, "kugi.toml"), "w", encoding="utf-8") as f:
+            f.write(
+                f'[tools.mycli_lit]\nversion = "1.2.3"\nurl = "{base_url}/downloads/tmpl-bundle-{{version}}.tar.gz"\n'
+                f'bin = ["my-cli-{mapped_arch}-{mapped_os}-1.2.3:my-cli"]\nsha256 = "{tmpl_sha}"\n'
+            )
+        reg.reset_counts()
+        r = run_kugi(kugi_bin, ["sync"], tmpl_env, cwd=tmpl_lit_proj)
+        assert_eq(0, r.returncode, f"literal dedup sync failed: {r.stderr}")
+        assert_eq(0, reg.count("/downloads/tmpl-bundle-1.2.3.tar.gz"), "expanded template and literal bin must share store entry")
 
     srv.shutdown()
     elapsed = time.monotonic() - t0

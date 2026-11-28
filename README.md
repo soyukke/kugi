@@ -48,6 +48,13 @@ asset = "ripgrep-{version}-{arch}-{os}.tar.gz"
 os_map = { darwin = "apple-darwin", linux = "unknown-linux-musl" }
 bin = ["rg"]
 
+[tools.my-cli]
+version = "1.0.0"
+url = "https://example.com/releases/my-cli-{version}-{os}-{arch}.gz"
+os_map = { darwin = "macos", linux = "linux" }
+arch_map = { aarch64 = "arm64", x86_64 = "amd64" }
+bin = ["my-cli-{arch}-{os}:my-cli"]
+
 [tools.zig]
 version = "0.16.0"
 url = "https://ziglang.org/download/{version}/zig-{arch}-{os}-{version}.tar.xz"
@@ -132,11 +139,11 @@ PKG_CONFIG_PATH = ["{asset.fonts}/lib/pkgconfig"]
 ## Commands (v0.1)
 
 - `kugi lock [--tool NAME] [--asset NAME] [--target OS-ARCH]... [--sync]` — Resolve URLs for the host or specified targets and merge SHA-256 hashes into `kugi.lock` (pass `--sync` to also extract, store, and link the host target in a single download).
-- `kugi sync` — Verify, fetch missing tools and assets, extract into the shared store, register this manifest root, and apply `[links]`.
+- `kugi sync` — Verify, fetch missing tools and assets, extract into the shared store (supporting tar/zip archives, raw binaries, and single-file `.gz` / `.zst` compressed binaries via auto-detection or `archive = "gz" | "zst" | "none"`), expand `{arch}` / `{os}` / `{version}` templates in `bin` source entries (using `arch_map` / `os_map`), register this manifest root, clean up stale shared `KUGI_HOME/bin/` store symlinks for tools switched to `mode = "bootstrap"`, and apply `[links]`.
 - `kugi exec -- <cmd> [args...]` — Run `<cmd>` with manifest tools prepended to `PATH` and `[env]` applied (expanding `~/`, `{manifest_dir}`, `{asset.<name>}`, and `{tool.<name>}`).
 - `kugi env` — Print shell `export` lines for the current manifest.
-- `kugi gc` — Remove roots whose manifest/worktree no longer exists, delete unreferenced tool/asset store entries, and enforce `max_size`.
-- `kugi status` — Inspect resolved tool/asset store paths, total disk usage, and reclaimable space.
+- `kugi gc` — Remove roots whose manifest/worktree no longer exists, delete unreferenced tool/asset store entries, prune stale/dangling shared bin symlinks, and enforce `max_size`.
+- `kugi status` — Inspect resolved tool/asset store paths, warn about stale shared bin symlinks shadowing bootstrap tools, and report total disk usage and reclaimable space.
 - `kugi version` — Print version.
 
 ## Development

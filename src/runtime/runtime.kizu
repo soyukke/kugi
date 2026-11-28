@@ -160,7 +160,7 @@ fn collect_tool_entries(
             let sb = sha.as_bytes();
             var key = string::new(allocator);
             defer key.deinit(allocator);
-            store::format_tool_store_key(allocator, tool, ub, sb, &var key) catch return Error::OutOfMemory;
+            store::format_tool_store_key(allocator, tool, ub, sb, os, arch, &var key) catch return Error::OutOfMemory;
             let kb = key.as_bytes();
 
             var store_dir = path::join(allocator, sd, kb) catch return Error::OutOfMemory;
@@ -806,12 +806,24 @@ pub fn run_status(
                     } else {
                         status_text = "missing";
                     }
+                    if is_global {
+                        let stale = store::has_stale_bootstrap_global_bin_link(handle, allocator, paths, &m, tool) catch false;
+                        if stale {
+                            var warn = string::new(allocator);
+                            defer warn.deinit(allocator);
+                            warn.append_bytes(allocator, "kugi: warning: stale shared bin symlink shadows bootstrap tool '") catch return Error::OutOfMemory;
+                            warn.append_bytes(allocator, tname) catch return Error::OutOfMemory;
+                            warn.append_bytes(allocator, "' (run `kugi sync` to clean up)") catch return Error::OutOfMemory;
+                            let wb = warn.as_bytes();
+                            let _ = io::write_stderr_line(handle, wb);
+                        }
+                    }
                 } else {
                     let ub = url.as_bytes();
                     let sb = sha.as_bytes();
                     var key = string::new(allocator);
                     defer key.deinit(allocator);
-                    store::format_tool_store_key(allocator, tool, ub, sb, &var key) catch return Error::OutOfMemory;
+                    store::format_tool_store_key(allocator, tool, ub, sb, os, arch_b, &var key) catch return Error::OutOfMemory;
                     let kb = key.as_bytes();
                     var entry_dir = path::join(allocator, sd, kb) catch return Error::OutOfMemory;
                     defer entry_dir.deinit(allocator);

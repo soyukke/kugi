@@ -571,6 +571,8 @@ fn publish_locked_part(
     manifest_dir: []u8,
     url_b: []u8,
     sha_b: []u8,
+    os: []u8,
+    arch: []u8,
     part_b: []u8,
     seq: i64,
     diag: &var string::String,
@@ -627,11 +629,15 @@ fn publish_locked_part(
         }
         var actual_sha = string::new(allocator);
         defer actual_sha.deinit(allocator);
-        if store::install_bootstrap_file(handle, allocator, paths, tool, url_b, sha_b, part_b, idb, seq, &var actual_sha) {} else |err| {
+        if store::install_bootstrap_file(handle, allocator, paths, tool, url_b, sha_b, os, arch, part_b, idb, seq, &var actual_sha) {} else |err| {
             posix::release_lock(&var guard);
             if err == store::Error::HashMismatch {
                 set_msg(allocator, diag, "sha256 mismatch during bootstrap install");
                 return Error::HashMismatch;
+            }
+            if err == store::Error::DecompressorNotFound {
+                set_msg(allocator, diag, "required decompressor (gzip/zstd) not found on PATH");
+                return Error::StoreFailed;
             }
             set_msg(allocator, diag, "failed to extract or install bootstrap tool");
             return Error::StoreFailed;
@@ -642,7 +648,7 @@ fn publish_locked_part(
 
     var key = string::new(allocator);
     defer key.deinit(allocator);
-    store::format_tool_store_key(allocator, tool, url_b, sha_b, &var key) catch return unlink_err(allocator, part_b, Error::OutOfMemory);
+    store::format_tool_store_key(allocator, tool, url_b, sha_b, os, arch, &var key) catch return unlink_err(allocator, part_b, Error::OutOfMemory);
     let kb = key.as_bytes();
 
     var entry_dir = path::join(allocator, sd, kb) catch return unlink_err(allocator, part_b, Error::OutOfMemory);
@@ -669,11 +675,15 @@ fn publish_locked_part(
     }
     var actual_sha = string::new(allocator);
     defer actual_sha.deinit(allocator);
-    if store::publish_verified_file(handle, allocator, paths, tool, url_b, sha_b, part_b, seq, &var actual_sha) {} else |err| {
+    if store::publish_verified_file(handle, allocator, paths, tool, url_b, sha_b, os, arch, part_b, seq, &var actual_sha) {} else |err| {
         posix::release_lock(&var guard);
         if err == store::Error::HashMismatch {
             set_msg(allocator, diag, "sha256 mismatch during publish");
             return Error::HashMismatch;
+        }
+        if err == store::Error::DecompressorNotFound {
+            set_msg(allocator, diag, "required decompressor (gzip/zstd) not found on PATH");
+            return Error::StoreFailed;
         }
         set_msg(allocator, diag, "failed to extract or publish tool into store");
         return Error::StoreFailed;
@@ -746,6 +756,10 @@ fn publish_locked_asset_part(
         if err == store::Error::HashMismatch {
             set_msg(allocator, diag, "sha256 mismatch during asset publish");
             return Error::HashMismatch;
+        }
+        if err == store::Error::DecompressorNotFound {
+            set_msg(allocator, diag, "required decompressor (gzip/zstd) not found on PATH");
+            return Error::StoreFailed;
         }
         set_msg(allocator, diag, "failed to extract or publish asset into store");
         return Error::StoreFailed;
@@ -901,11 +915,15 @@ fn sync_loaded_manifest(
                     }
                     var actual_sha = string::new(allocator);
                     defer actual_sha.deinit(allocator);
-                    if store::install_bootstrap_file(handle, allocator, paths, tool, url_b, sha_b, part_b, idb, ti + 1, &var actual_sha) {} else |err| {
+                    if store::install_bootstrap_file(handle, allocator, paths, tool, url_b, sha_b, os, arch_b, part_b, idb, ti + 1, &var actual_sha) {} else |err| {
                         posix::release_lock(&var guard);
                         if err == store::Error::HashMismatch {
                             set_msg(allocator, diag, "sha256 mismatch during bootstrap install");
                             return Error::HashMismatch;
+                        }
+                        if err == store::Error::DecompressorNotFound {
+                            set_msg(allocator, diag, "required decompressor (gzip/zstd) not found on PATH");
+                            return Error::StoreFailed;
                         }
                         set_msg(allocator, diag, "failed to extract or install bootstrap tool");
                         return Error::StoreFailed;
@@ -913,10 +931,13 @@ fn sync_loaded_manifest(
                 }
                 posix::release_lock(&var guard);
             }
+            if is_global {
+                let _ = store::cleanup_bootstrap_global_bin_links(handle, allocator, paths, m, tool) catch return fail_msg(allocator, diag, Error::IoFailed, "failed to remove stale shared bin symlink");
+            }
         } else {
             var key = string::new(allocator);
             defer key.deinit(allocator);
-            store::format_tool_store_key(allocator, tool, url_b, sha_b, &var key) catch return Error::OutOfMemory;
+            store::format_tool_store_key(allocator, tool, url_b, sha_b, os, arch_b, &var key) catch return Error::OutOfMemory;
             let kb = key.as_bytes();
 
             var entry_dir = path::join(allocator, sd, kb) catch return Error::OutOfMemory;
@@ -976,11 +997,15 @@ fn sync_loaded_manifest(
 
                 var actual_sha = string::new(allocator);
                 defer actual_sha.deinit(allocator);
-                if store::publish_verified_file(handle, allocator, paths, tool, url_b, sha_b, part_b, ti + 1, &var actual_sha) {} else |err| {
+                if store::publish_verified_file(handle, allocator, paths, tool, url_b, sha_b, os, arch_b, part_b, ti + 1, &var actual_sha) {} else |err| {
                     posix::release_lock(&var guard);
                     if err == store::Error::HashMismatch {
                         set_msg(allocator, diag, "sha256 mismatch during publish");
                         return Error::HashMismatch;
+                    }
+                    if err == store::Error::DecompressorNotFound {
+                        set_msg(allocator, diag, "required decompressor (gzip/zstd) not found on PATH");
+                        return Error::StoreFailed;
                     }
                     set_msg(allocator, diag, "failed to extract or publish tool into store");
                     return Error::StoreFailed;
@@ -1075,6 +1100,10 @@ fn sync_loaded_manifest(
                 if err == store::Error::HashMismatch {
                     set_msg(allocator, diag, "sha256 mismatch during asset publish");
                     return Error::HashMismatch;
+                }
+                if err == store::Error::DecompressorNotFound {
+                    set_msg(allocator, diag, "required decompressor (gzip/zstd) not found on PATH");
+                    return Error::StoreFailed;
                 }
                 set_msg(allocator, diag, "failed to extract or publish asset into store");
                 return Error::StoreFailed;
@@ -1347,7 +1376,7 @@ pub fn run_lock(
             let ver_b = tool.version.as_bytes();
             let sha_b = sha.as_bytes();
             if sync_after and is_host {
-                try publish_locked_part(handle, allocator, paths, tool, manifest_dir, url_b, sha_b, part_b, seq, diag);
+                try publish_locked_part(handle, allocator, paths, tool, manifest_dir, url_b, sha_b, t_os, t_arch, part_b, seq, diag);
             } else {
                 let _ = posix::unlink_if_exists(allocator, part_b);
             }

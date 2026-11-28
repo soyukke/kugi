@@ -169,7 +169,7 @@ pub fn collect_known_paths(
                 let sb = sha.as_bytes();
                 var key = string::new(allocator);
                 defer key.deinit(allocator);
-                store::format_tool_store_key(allocator, tool, ub, sb, &var key) catch return Error::OutOfMemory;
+                store::format_tool_store_key(allocator, tool, ub, sb, os, arch, &var key) catch return Error::OutOfMemory;
                 let kb = key.as_bytes();
                 var store_dir = path::join(allocator, sd, kb) catch return Error::OutOfMemory;
                 defer store_dir.deinit(allocator);
