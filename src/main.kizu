@@ -15,7 +15,7 @@ import std::process;
 import std::string;
 import std::testing;
 
-const VERSION = "0.1.0";
+const VERSION = "0.2.0";
 
 fn format_version() -> []u8 {
     return VERSION;
@@ -482,7 +482,7 @@ test "cli flags" {
     testing::expect(is_help_flag("help"));
     testing::expect(is_help_flag("--help"));
     testing::expect(is_help_flag("-h"));
-    testing::expect_equal<[]u8>("0.1.0", format_version());
+    testing::expect_equal<[]u8>("0.2.0", format_version());
 }
 
 test "manifest and lockfile integration" {
