@@ -8,12 +8,16 @@ lint:
 check: lint
 
 fmt:
+    #!/bin/sh
+    set -eu
     kizu_bin="${KIZU:-kizu}"
     for f in $(find src -name '*.kizu' -type f | sort); do
       "$kizu_bin" fmt --write "$f"
     done
 
 test:
+    #!/bin/sh
+    set -eu
     kizu_bin="${KIZU:-kizu}"
     "$kizu_bin" test .
 

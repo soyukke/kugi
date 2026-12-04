@@ -8,3 +8,5 @@ if [ ! -x dist/kugi ]; then
 fi
 
 python3 tests/integration.py dist/kugi
+
+python3 tests/npm_integration.py dist/kugi

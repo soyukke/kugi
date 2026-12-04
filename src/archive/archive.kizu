@@ -1,5 +1,6 @@
 import kugi::bytes;
 import kugi::manifest;
+import kugi::npm;
 import kugi::posix;
 import std::array;
 import std::fmt;
@@ -738,6 +739,15 @@ pub fn stage_store_entry(
     final_dir.append_bytes(allocator, "/final-") catch return Error::OutOfMemory;
     final_dir.append_bytes(allocator, nonce) catch return Error::OutOfMemory;
     let fdb = final_dir.as_bytes();
+
+    if tool.has_npm {
+        if npm::run(handle, allocator, npm::Operation::Stage, fdb, tool, part_path) {} else |_| {
+            let _ = posix::remove_tree(handle, allocator, fdb);
+            return Error::ArchiveInvalid;
+        }
+        out_final_dir.append_bytes(allocator, fdb) catch return Error::OutOfMemory;
+        return;
+    }
 
     var final_bin = path::join(allocator, fdb, "bin") catch return Error::OutOfMemory;
     defer final_bin.deinit(allocator);

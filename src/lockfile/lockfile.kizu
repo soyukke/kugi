@@ -15,11 +15,13 @@ pub error Error {
 }
 
 pub struct TargetLock {
+    pub npm_lock: string::String,
     pub url: string::String,
     pub sha256: string::String,
 }
 
 pub fn (self: TargetLock) deinit(allocator: Allocator) -> void {
+    self.npm_lock.deinit(allocator);
     self.url.deinit(allocator);
     self.sha256.deinit(allocator);
     return;
@@ -48,10 +50,34 @@ pub fn (self: Lockfile) deinit(allocator: Allocator) -> void {
     return;
 }
 
+pub struct WireTargetLock {
+    pub url: string::String,
+    pub sha256: string::String,
+    pub npm_lock: ?string::String,
+}
+
+pub fn (self: WireTargetLock) deinit(allocator: Allocator) -> void {
+    self.url.deinit(allocator);
+    self.sha256.deinit(allocator);
+    if self.npm_lock |payload| { payload.deinit(allocator); }
+    return;
+}
+
+pub struct WireToolLock {
+    pub version: string::String,
+    pub targets: map::Map<[]u8, WireTargetLock>,
+}
+
+pub fn (self: WireToolLock) deinit(allocator: Allocator) -> void {
+    self.version.deinit(allocator);
+    self.targets.deinit(allocator);
+    return;
+}
+
 struct WireLockfile {
     pub version: i64,
-    pub tools: ?map::Map<[]u8, ToolLock>,
-    pub assets: ?map::Map<[]u8, ToolLock>,
+    pub tools: ?map::Map<[]u8, WireToolLock>,
+    pub assets: ?map::Map<[]u8, WireToolLock>,
 }
 
 fn (self: WireLockfile) deinit(allocator: Allocator) -> void {
@@ -74,7 +100,7 @@ pub fn new_lockfile(allocator: Allocator) -> Lockfile {
 
 fn copy_and_validate_map(
     allocator: Allocator,
-    src: &map::Map<[]u8, ToolLock>,
+    src: &map::Map<[]u8, WireToolLock>,
     dst: &var map::Map<[]u8, ToolLock>,
 ) -> Error!void {
     var i = 0;
@@ -103,10 +129,16 @@ fn copy_and_validate_map(
                     errdefer owned_url.deinit(allocator);
                     var owned_sha = string::from_bytes(allocator, hash) catch return Error::OutOfMemory;
                     errdefer owned_sha.deinit(allocator);
-                    let target_copy = TargetLock {
+                    var target_copy = TargetLock {
+                        npm_lock: string::new(allocator),
                         url: move owned_url,
                         sha256: move owned_sha,
                     };
+                    errdefer target_copy.deinit(allocator);
+                    if entry.npm_lock |payload| {
+                        let raw = payload.as_bytes();
+                        target_copy.npm_lock.append_bytes(allocator, raw) catch return Error::OutOfMemory;
+                    }
                     targets.insert(allocator, target_name, move target_copy) catch return Error::OutOfMemory;
                 }
                 j = j + 1;
@@ -162,6 +194,7 @@ fn set_map_target(
     var owned_sha = string::from_bytes(allocator, sha256) catch return Error::OutOfMemory;
     errdefer owned_sha.deinit(allocator);
     let target_entry = TargetLock {
+        npm_lock: string::new(allocator),
         url: move owned_url,
         sha256: move owned_sha,
     };
@@ -275,6 +308,10 @@ fn encode_lock_map(
                     let sha_b = entry.sha256.as_bytes();
                     enc.write_bytes_field("url", url_b) catch return Error::OutOfMemory;
                     enc.write_bytes_field("sha256", sha_b) catch return Error::OutOfMemory;
+                    if entry.npm_lock.len() > 0 {
+                        let raw = entry.npm_lock.as_bytes();
+                        enc.write_bytes_field("npm_lock", raw) catch return Error::OutOfMemory;
+                    }
                     enc.end_object() catch return Error::OutOfMemory;
                 }
                 ki = ki + 1;

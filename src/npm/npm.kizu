@@ -1,0 +1,74 @@
+import kugi::manifest;
+import kugi::posix;
+import std::array;
+import std::io;
+import std::process;
+import std::string;
+
+pub enum Operation {
+    Lock,
+    Stage,
+    Check,
+}
+
+pub fn run(
+    handle: Io,
+    allocator: Allocator,
+    mode: Operation,
+    location: []u8,
+    tool: &manifest::ToolSpec,
+    payload: []u8,
+) -> posix::Error!void {
+    var args = array::new<string::String>(allocator);
+    defer args.deinit(allocator);
+    let pkg = tool.npm.as_bytes();
+    let ver = tool.version.as_bytes();
+    let registry = tool.registry.as_bytes();
+    let script = @embed_file("src/npm/driver.cjs");
+    var runtime_path = string::new(allocator);
+    defer runtime_path.deinit(allocator);
+    runtime_path.append_bytes(allocator, "PATH=") catch return posix::Error::OutOfMemory;
+    if process::env("KUGI_NPM_RUNTIME_PATH") |prefix| { runtime_path.append_bytes(allocator, prefix) catch return posix::Error::OutOfMemory; }
+    if process::env("PATH") |current| { runtime_path.append_bytes(allocator, current) catch return posix::Error::OutOfMemory; }
+    let runtime_bytes = runtime_path.as_bytes();
+    try append_arg(allocator, &var args, "/usr/bin/env");
+    try append_arg(allocator, &var args, runtime_bytes);
+    try append_arg(allocator, &var args, "node");
+    try append_arg(allocator, &var args, "-e");
+    try append_arg(allocator, &var args, script);
+    let operation = if mode == Operation::Lock { "lock" } else if mode == Operation::Stage { "stage" } else { "check" };
+    try append_arg(allocator, &var args, operation);
+    try append_arg(allocator, &var args, location);
+    try append_arg(allocator, &var args, pkg);
+    try append_arg(allocator, &var args, ver);
+    try append_arg(allocator, &var args, registry);
+    try append_arg(allocator, &var args, if tool.allow_scripts { "true" } else { "false" });
+    try append_arg(allocator, &var args, payload);
+    var bi = 0;
+    while tool.bins.at(bi) |bin| {
+        var arg = string::new(allocator);
+        errdefer arg.deinit(allocator);
+        let src = bin.source.as_bytes();
+        let dst = bin.dest.as_bytes();
+        arg.append_bytes(allocator, src) catch return posix::Error::OutOfMemory;
+        arg.append_bytes(allocator, ":") catch return posix::Error::OutOfMemory;
+        arg.append_bytes(allocator, dst) catch return posix::Error::OutOfMemory;
+        args.append(allocator, move arg) catch return posix::Error::OutOfMemory;
+        bi = bi + 1;
+    }
+    var output = string::new(allocator);
+    defer output.deinit(allocator);
+    let status = try posix::spawn_capture_stdout(allocator, &args, &var output);
+    if status != 0 {
+        let message = output.as_bytes();
+        let _ = io::write_stderr_line(handle, message);
+        return posix::Error::ExecFailed;
+    }
+    return;
+}
+
+fn append_arg(allocator: Allocator, args: &var array::Array<string::String>, value: []u8) -> posix::Error!void {
+    let arg = string::from_bytes(allocator, value) catch return posix::Error::OutOfMemory;
+    args.append(allocator, move arg) catch return posix::Error::OutOfMemory;
+    return;
+}

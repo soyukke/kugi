@@ -3,6 +3,7 @@ import kugi::fetch;
 import kugi::hash;
 import kugi::lockfile;
 import kugi::manifest;
+import kugi::npm;
 import kugi::posix;
 import kugi::resolve;
 import kugi::roots;
@@ -768,6 +769,51 @@ fn publish_locked_asset_part(
     return;
 }
 
+fn provides_npm_runtime(tool: &manifest::ToolSpec) -> bool {
+    if tool.has_npm { return false; }
+    var i = 0;
+    while tool.bins.at(i) |bin| {
+        let name = bin.dest.as_bytes();
+        if mem::equal_bytes(name, "node") or mem::equal_bytes(name, "npm") { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn prepare_npm_runtime(
+    allocator: Allocator,
+    paths: &store::Paths,
+    m: &manifest::Manifest,
+    lf: &lockfile::Lockfile,
+    manifest_dir: []u8,
+    os: []u8,
+    arch: []u8,
+) -> Error!void {
+    var tools = map::new<[]u8, string::String>(allocator);
+    defer tools.deinit(allocator);
+    var assets = map::new<[]u8, string::String>(allocator);
+    defer assets.deinit(allocator);
+    resolve::collect_known_paths(allocator, paths, m, lf, manifest_dir, os, arch, &var tools, &var assets) catch return Error::Unlocked;
+    var prefix = string::new(allocator);
+    defer prefix.deinit(allocator);
+    var i = 0;
+    while m.tools.at(i) |tool| {
+        if provides_npm_runtime(tool) {
+            let name = tool.name.as_bytes();
+            if tools.at(name) |dir| {
+                let raw = dir.as_bytes();
+                prefix.append_bytes(allocator, raw) catch return Error::OutOfMemory;
+                if tool.mode == manifest::InstallMode::Store { prefix.append_bytes(allocator, "/bin") catch return Error::OutOfMemory; }
+                prefix.append_bytes(allocator, ":") catch return Error::OutOfMemory;
+            } else { return Error::Unlocked; }
+        }
+        i = i + 1;
+    }
+    let runtime_prefix = prefix.as_bytes();
+    posix::set_env(allocator, "KUGI_NPM_RUNTIME_PATH", runtime_prefix) catch return Error::IoFailed;
+    return;
+}
+
 fn sync_loaded_manifest(
     handle: Io,
     allocator: Allocator,
@@ -846,30 +892,117 @@ fn sync_loaded_manifest(
     let td = paths.tmp_dir.as_bytes();
     let home_b = paths.home_dir.as_bytes();
 
-    var ti = 0;
-    while m.tools.at(ti) |tool| {
-        let tname = tool.name.as_bytes();
-        var url = string::new(allocator);
-        defer url.deinit(allocator);
-        var expected_sha = string::new(allocator);
-        defer expected_sha.deinit(allocator);
-        let _ = try resolve_tool_lock(allocator, tool, lf, os, arch_b, &var url, &var expected_sha);
-        let url_b = url.as_bytes();
-        let sha_b = expected_sha.as_bytes();
+    var npm_pass = 0;
+    while npm_pass < 2 {
+        var ti = 0;
+        while m.tools.at(ti) |tool| {
+            if tool.has_npm != (npm_pass == 1) {
+                ti = ti + 1;
+                continue;
+            }
+            if tool.has_npm {
+                try prepare_npm_runtime(allocator, paths, m, lf, manifest_dir, os, arch_b);
+            }
+            let tname = tool.name.as_bytes();
+            var url = string::new(allocator);
+            defer url.deinit(allocator);
+            var expected_sha = string::new(allocator);
+            defer expected_sha.deinit(allocator);
+            let _ = try resolve_tool_lock(allocator, tool, lf, os, arch_b, &var url, &var expected_sha);
+            let url_b = url.as_bytes();
+            let sha_b = expected_sha.as_bytes();
 
-        if tool.mode == manifest::InstallMode::Bootstrap {
-            var install_dir = string::new(allocator);
-            defer install_dir.deinit(allocator);
-            let raw_dir = tool.install_dir.as_bytes();
-            try resolve_user_path(allocator, raw_dir, home_b, manifest_dir, &var install_dir);
-            let idb = install_dir.as_bytes();
+            if tool.mode == manifest::InstallMode::Bootstrap {
+                var install_dir = string::new(allocator);
+                defer install_dir.deinit(allocator);
+                let raw_dir = tool.install_dir.as_bytes();
+                try resolve_user_path(allocator, raw_dir, home_b, manifest_dir, &var install_dir);
+                let idb = install_dir.as_bytes();
 
-            let already = store::bootstrap_all_present(handle, allocator, idb, tool) catch return Error::StoreFailed;
-            if !already {
+                let already = store::bootstrap_all_present(handle, allocator, idb, tool) catch return Error::StoreFailed;
+                if !already {
+                    var lock_name = string::new(allocator);
+                    defer lock_name.deinit(allocator);
+                    lock_name.append_bytes(allocator, "bootstrap-") catch return Error::OutOfMemory;
+                    lock_name.append_bytes(allocator, tname) catch return Error::OutOfMemory;
+                    lock_name.append_bytes(allocator, ".lock") catch return Error::OutOfMemory;
+                    let lnb = lock_name.as_bytes();
+                    var lock_file = path::join(allocator, ld, lnb) catch return Error::OutOfMemory;
+                    defer lock_file.deinit(allocator);
+                    let lfb = lock_file.as_bytes();
+
+                    var guard = posix::acquire_exclusive_lock(allocator, lfb) catch return Error::IoFailed;
+                    let still_present = store::bootstrap_all_present(handle, allocator, idb, tool) catch return unlock_err(&var guard, Error::StoreFailed);
+                    if !still_present {
+                        var nonce = string::new(allocator);
+                        defer nonce.deinit(allocator);
+                        store::make_nonce(allocator, ti + 1, &var nonce) catch return unlock_err(&var guard, Error::OutOfMemory);
+                        let nb = nonce.as_bytes();
+                        var part = string::new(allocator);
+                        defer part.deinit(allocator);
+                        part.append_bytes(allocator, td) catch return unlock_err(&var guard, Error::OutOfMemory);
+                        part.append_bytes(allocator, "/boot-") catch return unlock_err(&var guard, Error::OutOfMemory);
+                        part.append_bytes(allocator, nb) catch return unlock_err(&var guard, Error::OutOfMemory);
+                        part.append_bytes(allocator, ".part") catch return unlock_err(&var guard, Error::OutOfMemory);
+                        let part_b = part.as_bytes();
+
+                        var dl_sha = string::new(allocator);
+                        defer dl_sha.deinit(allocator);
+                        var status: i64 = 0;
+                        if fetch::download_to_file(handle, allocator, url_b, part_b, &var dl_sha, &var status) {} else |err| {
+                            let _ = posix::unlink_if_exists(allocator, part_b);
+                            posix::release_lock(&var guard);
+                            format_download_error(allocator, diag, tname, url_b, err, status);
+                            return Error::DownloadFailed;
+                        }
+                        let dsb = dl_sha.as_bytes();
+                        if !hash::equal_digest(dsb, sha_b) {
+                            let _ = posix::unlink_if_exists(allocator, part_b);
+                            posix::release_lock(&var guard);
+                            diag.clear();
+                            diag.append_bytes(allocator, "sha256 mismatch for '") catch return Error::OutOfMemory;
+                            diag.append_bytes(allocator, tname) catch return Error::OutOfMemory;
+                            diag.append_bytes(allocator, "': expected ") catch return Error::OutOfMemory;
+                            diag.append_bytes(allocator, sha_b) catch return Error::OutOfMemory;
+                            diag.append_bytes(allocator, ", got ") catch return Error::OutOfMemory;
+                            diag.append_bytes(allocator, dsb) catch return Error::OutOfMemory;
+                            return Error::HashMismatch;
+                        }
+                        var actual_sha = string::new(allocator);
+                        defer actual_sha.deinit(allocator);
+                        if store::install_bootstrap_file(handle, allocator, paths, tool, url_b, sha_b, os, arch_b, part_b, idb, ti + 1, &var actual_sha) {} else |err| {
+                            posix::release_lock(&var guard);
+                            if err == store::Error::HashMismatch {
+                                set_msg(allocator, diag, "sha256 mismatch during bootstrap install");
+                                return Error::HashMismatch;
+                            }
+                            if err == store::Error::DecompressorNotFound {
+                                set_msg(allocator, diag, "required decompressor (gzip/zstd) not found on PATH");
+                                return Error::StoreFailed;
+                            }
+                            set_msg(allocator, diag, "failed to extract or install bootstrap tool");
+                            return Error::StoreFailed;
+                        }
+                    }
+                    posix::release_lock(&var guard);
+                }
+                if is_global {
+                    let _ = store::cleanup_bootstrap_global_bin_links(handle, allocator, paths, m, tool) catch return fail_msg(allocator, diag, Error::IoFailed, "failed to remove stale shared bin symlink");
+                }
+            } else {
+                var key = string::new(allocator);
+                defer key.deinit(allocator);
+                store::format_tool_store_key(allocator, tool, url_b, sha_b, os, arch_b, &var key) catch return Error::OutOfMemory;
+                let kb = key.as_bytes();
+
+                var entry_dir = path::join(allocator, sd, kb) catch return Error::OutOfMemory;
+                defer entry_dir.deinit(allocator);
+                let edb = entry_dir.as_bytes();
+
                 var lock_name = string::new(allocator);
                 defer lock_name.deinit(allocator);
-                lock_name.append_bytes(allocator, "bootstrap-") catch return Error::OutOfMemory;
-                lock_name.append_bytes(allocator, tname) catch return Error::OutOfMemory;
+                lock_name.append_bytes(allocator, "store-") catch return Error::OutOfMemory;
+                lock_name.append_bytes(allocator, kb) catch return Error::OutOfMemory;
                 lock_name.append_bytes(allocator, ".lock") catch return Error::OutOfMemory;
                 let lnb = lock_name.as_bytes();
                 var lock_file = path::join(allocator, ld, lnb) catch return Error::OutOfMemory;
@@ -877,8 +1010,14 @@ fn sync_loaded_manifest(
                 let lfb = lock_file.as_bytes();
 
                 var guard = posix::acquire_exclusive_lock(allocator, lfb) catch return Error::IoFailed;
-                let still_present = store::bootstrap_all_present(handle, allocator, idb, tool) catch return unlock_err(&var guard, Error::StoreFailed);
-                if !still_present {
+                let existing = posix::inspect_path(handle, allocator, edb) catch return unlock_err(&var guard, Error::IoFailed);
+                if existing == posix::PathKind::Dir {
+                    if tool.has_npm {
+                        npm::run(handle, allocator, npm::Operation::Check, edb, tool, "") catch return unlock_err(&var guard, Error::StoreFailed);
+                    }
+                    posix::touch_now(allocator, edb);
+                    posix::release_lock(&var guard);
+                } else {
                     var nonce = string::new(allocator);
                     defer nonce.deinit(allocator);
                     store::make_nonce(allocator, ti + 1, &var nonce) catch return unlock_err(&var guard, Error::OutOfMemory);
@@ -886,7 +1025,7 @@ fn sync_loaded_manifest(
                     var part = string::new(allocator);
                     defer part.deinit(allocator);
                     part.append_bytes(allocator, td) catch return unlock_err(&var guard, Error::OutOfMemory);
-                    part.append_bytes(allocator, "/boot-") catch return unlock_err(&var guard, Error::OutOfMemory);
+                    part.append_bytes(allocator, "/dl-") catch return unlock_err(&var guard, Error::OutOfMemory);
                     part.append_bytes(allocator, nb) catch return unlock_err(&var guard, Error::OutOfMemory);
                     part.append_bytes(allocator, ".part") catch return unlock_err(&var guard, Error::OutOfMemory);
                     let part_b = part.as_bytes();
@@ -894,7 +1033,26 @@ fn sync_loaded_manifest(
                     var dl_sha = string::new(allocator);
                     defer dl_sha.deinit(allocator);
                     var status: i64 = 0;
-                    if fetch::download_to_file(handle, allocator, url_b, part_b, &var dl_sha, &var status) {} else |err| {
+                    if tool.has_npm {
+                        var target_key = string::new(allocator);
+                        defer target_key.deinit(allocator);
+                        target_key.append_bytes(allocator, os) catch return unlock_err(&var guard, Error::OutOfMemory);
+                        target_key.append_bytes(allocator, "-") catch return unlock_err(&var guard, Error::OutOfMemory);
+                        target_key.append_bytes(allocator, arch_b) catch return unlock_err(&var guard, Error::OutOfMemory);
+                        let tkb = target_key.as_bytes();
+                        var found_payload = false;
+                        if lf.tools.at(tname) |entry| {
+                            if entry.targets.at(tkb) |target| {
+                                if target.npm_lock.len() > 0 {
+                                    let raw = target.npm_lock.as_bytes();
+                                    posix::write_file_atomic(handle, allocator, part_b, raw, nb) catch return unlock_err(&var guard, Error::IoFailed);
+                                    posix::hash_file_sha256(allocator, part_b, &var dl_sha) catch return unlock_err(&var guard, Error::IoFailed);
+                                    found_payload = true;
+                                }
+                            }
+                        }
+                        if !found_payload { return unlock_err(&var guard, Error::Unlocked); }
+                    } else if fetch::download_to_file(handle, allocator, url_b, part_b, &var dl_sha, &var status) {} else |err| {
                         let _ = posix::unlink_if_exists(allocator, part_b);
                         posix::release_lock(&var guard);
                         format_download_error(allocator, diag, tname, url_b, err, status);
@@ -913,113 +1071,34 @@ fn sync_loaded_manifest(
                         diag.append_bytes(allocator, dsb) catch return Error::OutOfMemory;
                         return Error::HashMismatch;
                     }
+
                     var actual_sha = string::new(allocator);
                     defer actual_sha.deinit(allocator);
-                    if store::install_bootstrap_file(handle, allocator, paths, tool, url_b, sha_b, os, arch_b, part_b, idb, ti + 1, &var actual_sha) {} else |err| {
+                    if store::publish_verified_file(handle, allocator, paths, tool, url_b, sha_b, os, arch_b, part_b, ti + 1, &var actual_sha) {} else |err| {
                         posix::release_lock(&var guard);
                         if err == store::Error::HashMismatch {
-                            set_msg(allocator, diag, "sha256 mismatch during bootstrap install");
+                            set_msg(allocator, diag, "sha256 mismatch during publish");
                             return Error::HashMismatch;
                         }
                         if err == store::Error::DecompressorNotFound {
                             set_msg(allocator, diag, "required decompressor (gzip/zstd) not found on PATH");
                             return Error::StoreFailed;
                         }
-                        set_msg(allocator, diag, "failed to extract or install bootstrap tool");
+                        set_msg(allocator, diag, "failed to extract or publish tool into store");
                         return Error::StoreFailed;
                     }
-                }
-                posix::release_lock(&var guard);
-            }
-            if is_global {
-                let _ = store::cleanup_bootstrap_global_bin_links(handle, allocator, paths, m, tool) catch return fail_msg(allocator, diag, Error::IoFailed, "failed to remove stale shared bin symlink");
-            }
-        } else {
-            var key = string::new(allocator);
-            defer key.deinit(allocator);
-            store::format_tool_store_key(allocator, tool, url_b, sha_b, os, arch_b, &var key) catch return Error::OutOfMemory;
-            let kb = key.as_bytes();
-
-            var entry_dir = path::join(allocator, sd, kb) catch return Error::OutOfMemory;
-            defer entry_dir.deinit(allocator);
-            let edb = entry_dir.as_bytes();
-
-            var lock_name = string::new(allocator);
-            defer lock_name.deinit(allocator);
-            lock_name.append_bytes(allocator, "store-") catch return Error::OutOfMemory;
-            lock_name.append_bytes(allocator, kb) catch return Error::OutOfMemory;
-            lock_name.append_bytes(allocator, ".lock") catch return Error::OutOfMemory;
-            let lnb = lock_name.as_bytes();
-            var lock_file = path::join(allocator, ld, lnb) catch return Error::OutOfMemory;
-            defer lock_file.deinit(allocator);
-            let lfb = lock_file.as_bytes();
-
-            var guard = posix::acquire_exclusive_lock(allocator, lfb) catch return Error::IoFailed;
-            let existing = posix::inspect_path(handle, allocator, edb) catch return unlock_err(&var guard, Error::IoFailed);
-            if existing == posix::PathKind::Dir {
-                posix::touch_now(allocator, edb);
-                posix::release_lock(&var guard);
-            } else {
-                var nonce = string::new(allocator);
-                defer nonce.deinit(allocator);
-                store::make_nonce(allocator, ti + 1, &var nonce) catch return unlock_err(&var guard, Error::OutOfMemory);
-                let nb = nonce.as_bytes();
-                var part = string::new(allocator);
-                defer part.deinit(allocator);
-                part.append_bytes(allocator, td) catch return unlock_err(&var guard, Error::OutOfMemory);
-                part.append_bytes(allocator, "/dl-") catch return unlock_err(&var guard, Error::OutOfMemory);
-                part.append_bytes(allocator, nb) catch return unlock_err(&var guard, Error::OutOfMemory);
-                part.append_bytes(allocator, ".part") catch return unlock_err(&var guard, Error::OutOfMemory);
-                let part_b = part.as_bytes();
-
-                var dl_sha = string::new(allocator);
-                defer dl_sha.deinit(allocator);
-                var status: i64 = 0;
-                if fetch::download_to_file(handle, allocator, url_b, part_b, &var dl_sha, &var status) {} else |err| {
-                    let _ = posix::unlink_if_exists(allocator, part_b);
                     posix::release_lock(&var guard);
-                    format_download_error(allocator, diag, tname, url_b, err, status);
-                    return Error::DownloadFailed;
-                }
-                let dsb = dl_sha.as_bytes();
-                if !hash::equal_digest(dsb, sha_b) {
-                    let _ = posix::unlink_if_exists(allocator, part_b);
-                    posix::release_lock(&var guard);
-                    diag.clear();
-                    diag.append_bytes(allocator, "sha256 mismatch for '") catch return Error::OutOfMemory;
-                    diag.append_bytes(allocator, tname) catch return Error::OutOfMemory;
-                    diag.append_bytes(allocator, "': expected ") catch return Error::OutOfMemory;
-                    diag.append_bytes(allocator, sha_b) catch return Error::OutOfMemory;
-                    diag.append_bytes(allocator, ", got ") catch return Error::OutOfMemory;
-                    diag.append_bytes(allocator, dsb) catch return Error::OutOfMemory;
-                    return Error::HashMismatch;
                 }
 
-                var actual_sha = string::new(allocator);
-                defer actual_sha.deinit(allocator);
-                if store::publish_verified_file(handle, allocator, paths, tool, url_b, sha_b, os, arch_b, part_b, ti + 1, &var actual_sha) {} else |err| {
-                    posix::release_lock(&var guard);
-                    if err == store::Error::HashMismatch {
-                        set_msg(allocator, diag, "sha256 mismatch during publish");
-                        return Error::HashMismatch;
-                    }
-                    if err == store::Error::DecompressorNotFound {
-                        set_msg(allocator, diag, "required decompressor (gzip/zstd) not found on PATH");
-                        return Error::StoreFailed;
-                    }
-                    set_msg(allocator, diag, "failed to extract or publish tool into store");
-                    return Error::StoreFailed;
+                try append_unique_store_key(allocator, &var store_keys, kb);
+
+                if is_global {
+                    try update_global_bin_links(allocator, paths, tool, kb, ti + 1);
                 }
-                posix::release_lock(&var guard);
             }
-
-            try append_unique_store_key(allocator, &var store_keys, kb);
-
-            if is_global {
-                try update_global_bin_links(allocator, paths, tool, kb, ti + 1);
-            }
+            ti = ti + 1;
         }
-        ti = ti + 1;
+        npm_pass = npm_pass + 1;
     }
 
     var ai = 0;
@@ -1060,7 +1139,7 @@ fn sync_loaded_manifest(
         } else {
             var nonce = string::new(allocator);
             defer nonce.deinit(allocator);
-            store::make_nonce(allocator, ti + ai + 1, &var nonce) catch return unlock_err(&var guard, Error::OutOfMemory);
+            store::make_nonce(allocator, m.tools.len() + ai + 1, &var nonce) catch return unlock_err(&var guard, Error::OutOfMemory);
             let nb = nonce.as_bytes();
             var part = string::new(allocator);
             defer part.deinit(allocator);
@@ -1095,7 +1174,7 @@ fn sync_loaded_manifest(
 
             var actual_sha = string::new(allocator);
             defer actual_sha.deinit(allocator);
-            if store::publish_verified_asset_file(handle, allocator, paths, asset, url_b, sha_b, part_b, ti + ai + 1, &var actual_sha) {} else |err| {
+            if store::publish_verified_asset_file(handle, allocator, paths, asset, url_b, sha_b, part_b, m.tools.len() + ai + 1, &var actual_sha) {} else |err| {
                 posix::release_lock(&var guard);
                 if err == store::Error::HashMismatch {
                     set_msg(allocator, diag, "sha256 mismatch during asset publish");
@@ -1134,7 +1213,7 @@ fn sync_loaded_manifest(
             let sb = script.as_bytes();
             var wkey = string::new(allocator);
             defer wkey.deinit(allocator);
-            if store::publish_wrapper_script(handle, allocator, paths, wname, sb, ti + ai + wi + 1, &var wkey) {} else |_| {
+            if store::publish_wrapper_script(handle, allocator, paths, wname, sb, m.tools.len() + ai + wi + 1, &var wkey) {} else |_| {
                 set_msg(allocator, diag, "failed to publish wrapper into store");
                 return Error::StoreFailed;
             }
@@ -1290,6 +1369,14 @@ pub fn run_lock(
 
     let has_filter = only_tools.len() > 0 or only_assets.len() > 0;
 
+    var needs_npm_runtime = false;
+    var npm_index = 0;
+    while m.tools.at(npm_index) |tool| {
+        let name = tool.name.as_bytes();
+        if tool.has_npm and (!has_filter or array_contains_bytes(only_tools, name)) { needs_npm_runtime = true; }
+        npm_index = npm_index + 1;
+    }
+
     let host_os = posix::detect_os();
     var host_arch = string::new(allocator);
     defer host_arch.deinit(allocator);
@@ -1332,71 +1419,102 @@ pub fn run_lock(
 
     let td = paths.tmp_dir.as_bytes();
     var seq: i64 = 0;
-    var i = 0;
-    while m.tools.at(i) |tool| {
-        let tname = tool.name.as_bytes();
-        if has_filter and !array_contains_bytes(only_tools, tname) {
+    var npm_pass = 0;
+    while npm_pass < 2 {
+        var i = 0;
+        while m.tools.at(i) |tool| {
+            if tool.has_npm != (npm_pass == 1) {
+                i = i + 1;
+                continue;
+            }
+            let tname = tool.name.as_bytes();
+            if has_filter and !array_contains_bytes(only_tools, tname) and !(needs_npm_runtime and provides_npm_runtime(tool)) {
+                i = i + 1;
+                continue;
+            }
+            if tool.has_npm {
+                try prepare_npm_runtime(allocator, paths, &m, &lf, manifest_dir, host_os, host_arch_b);
+            }
+            var t_idx = 0;
+            while targets.at(t_idx) |target| {
+                let t_os = target.os.as_bytes();
+                let t_arch = target.arch.as_bytes();
+                let tkb = target.key.as_bytes();
+                let is_host = mem::equal_bytes(t_os, host_os) and mem::equal_bytes(t_arch, host_arch_b);
+                seq = seq + 1;
+                var url = string::new(allocator);
+                defer url.deinit(allocator);
+                manifest::resolve_tool_url(allocator, tool, t_os, t_arch, &var url) catch return Error::OutOfMemory;
+                let url_b = url.as_bytes();
+
+                var nonce = string::new(allocator);
+                defer nonce.deinit(allocator);
+                store::make_nonce(allocator, seq, &var nonce) catch return Error::OutOfMemory;
+                let nb = nonce.as_bytes();
+
+                var part = string::new(allocator);
+                defer part.deinit(allocator);
+                part.append_bytes(allocator, td) catch return Error::OutOfMemory;
+                part.append_bytes(allocator, "/lock-") catch return Error::OutOfMemory;
+                part.append_bytes(allocator, nb) catch return Error::OutOfMemory;
+                part.append_bytes(allocator, ".part") catch return Error::OutOfMemory;
+                let part_b = part.as_bytes();
+
+                var sha = string::new(allocator);
+                defer sha.deinit(allocator);
+                var status: i64 = 0;
+                if tool.has_npm {
+                    if !is_host { return fail_msg(allocator, diag, Error::UsageError, "npm locking requires the host target"); }
+                    npm::run(handle, allocator, npm::Operation::Lock, part_b, tool, "") catch return fail_msg(allocator, diag, Error::DownloadFailed, "npm lock failed");
+                    posix::hash_file_sha256(allocator, part_b, &var sha) catch return Error::IoFailed;
+                } else if fetch::download_to_file(handle, allocator, url_b, part_b, &var sha, &var status) {} else |err| {
+                    let _ = posix::unlink_if_exists(allocator, part_b);
+                    format_download_error(allocator, diag, tname, url_b, err, status);
+                    return Error::DownloadFailed;
+                }
+
+                var npm_payload = string::new(allocator);
+                defer npm_payload.deinit(allocator);
+                if tool.has_npm {
+                    let payload = fs::read_file(handle, allocator, part_b, mem::Limit::Bytes(16777216)) catch return Error::IoFailed;
+                    defer payload.deinit(allocator);
+                    let raw = payload.as_bytes();
+                    npm_payload.append_bytes(allocator, raw) catch return Error::OutOfMemory;
+                }
+                let ver_b = tool.version.as_bytes();
+                let sha_b = sha.as_bytes();
+                if is_host and (sync_after or (needs_npm_runtime and provides_npm_runtime(tool))) {
+                    try publish_locked_part(handle, allocator, paths, tool, manifest_dir, url_b, sha_b, t_os, t_arch, part_b, seq, diag);
+                } else {
+                    let _ = posix::unlink_if_exists(allocator, part_b);
+                }
+                lockfile::set_target(allocator, &var lf, tname, ver_b, tkb, url_b, sha_b) catch return fail_msg(allocator, diag, Error::IoFailed, "failed to record lock entry");
+                if tool.has_npm {
+                    if lf.tools.at_mut(tname) |entry| {
+                        if entry.targets.at_mut(tkb) |target_entry| {
+                            let raw = npm_payload.as_bytes();
+                            target_entry.npm_lock.append_bytes(allocator, raw) catch return Error::OutOfMemory;
+                        }
+                    }
+                }
+
+                var line = string::new(allocator);
+                defer line.deinit(allocator);
+                line.append_bytes(allocator, "locked ") catch return Error::OutOfMemory;
+                line.append_bytes(allocator, tname) catch return Error::OutOfMemory;
+                line.append_bytes(allocator, " ") catch return Error::OutOfMemory;
+                line.append_bytes(allocator, ver_b) catch return Error::OutOfMemory;
+                line.append_bytes(allocator, " (") catch return Error::OutOfMemory;
+                line.append_bytes(allocator, tkb) catch return Error::OutOfMemory;
+                line.append_bytes(allocator, ") ") catch return Error::OutOfMemory;
+                line.append_bytes(allocator, sha_b) catch return Error::OutOfMemory;
+                let lb = line.as_bytes();
+                let _ = io::write_stdout_line(handle, lb);
+                t_idx = t_idx + 1;
+            }
             i = i + 1;
-            continue;
         }
-        var t_idx = 0;
-        while targets.at(t_idx) |target| {
-            let t_os = target.os.as_bytes();
-            let t_arch = target.arch.as_bytes();
-            let tkb = target.key.as_bytes();
-            let is_host = mem::equal_bytes(t_os, host_os) and mem::equal_bytes(t_arch, host_arch_b);
-            seq = seq + 1;
-            var url = string::new(allocator);
-            defer url.deinit(allocator);
-            manifest::resolve_tool_url(allocator, tool, t_os, t_arch, &var url) catch return Error::OutOfMemory;
-            let url_b = url.as_bytes();
-
-            var nonce = string::new(allocator);
-            defer nonce.deinit(allocator);
-            store::make_nonce(allocator, seq, &var nonce) catch return Error::OutOfMemory;
-            let nb = nonce.as_bytes();
-
-            var part = string::new(allocator);
-            defer part.deinit(allocator);
-            part.append_bytes(allocator, td) catch return Error::OutOfMemory;
-            part.append_bytes(allocator, "/lock-") catch return Error::OutOfMemory;
-            part.append_bytes(allocator, nb) catch return Error::OutOfMemory;
-            part.append_bytes(allocator, ".part") catch return Error::OutOfMemory;
-            let part_b = part.as_bytes();
-
-            var sha = string::new(allocator);
-            defer sha.deinit(allocator);
-            var status: i64 = 0;
-            if fetch::download_to_file(handle, allocator, url_b, part_b, &var sha, &var status) {} else |err| {
-                let _ = posix::unlink_if_exists(allocator, part_b);
-                format_download_error(allocator, diag, tname, url_b, err, status);
-                return Error::DownloadFailed;
-            }
-
-            let ver_b = tool.version.as_bytes();
-            let sha_b = sha.as_bytes();
-            if sync_after and is_host {
-                try publish_locked_part(handle, allocator, paths, tool, manifest_dir, url_b, sha_b, t_os, t_arch, part_b, seq, diag);
-            } else {
-                let _ = posix::unlink_if_exists(allocator, part_b);
-            }
-            lockfile::set_target(allocator, &var lf, tname, ver_b, tkb, url_b, sha_b) catch return fail_msg(allocator, diag, Error::IoFailed, "failed to record lock entry");
-
-            var line = string::new(allocator);
-            defer line.deinit(allocator);
-            line.append_bytes(allocator, "locked ") catch return Error::OutOfMemory;
-            line.append_bytes(allocator, tname) catch return Error::OutOfMemory;
-            line.append_bytes(allocator, " ") catch return Error::OutOfMemory;
-            line.append_bytes(allocator, ver_b) catch return Error::OutOfMemory;
-            line.append_bytes(allocator, " (") catch return Error::OutOfMemory;
-            line.append_bytes(allocator, tkb) catch return Error::OutOfMemory;
-            line.append_bytes(allocator, ") ") catch return Error::OutOfMemory;
-            line.append_bytes(allocator, sha_b) catch return Error::OutOfMemory;
-            let lb = line.as_bytes();
-            let _ = io::write_stdout_line(handle, lb);
-            t_idx = t_idx + 1;
-        }
-        i = i + 1;
+        npm_pass = npm_pass + 1;
     }
 
     var ai = 0;

@@ -307,6 +307,13 @@ pub fn format_tool_store_key(
     arch: []u8,
     out: &var string::String,
 ) -> mem::Error!void {
+    if tool.has_npm {
+        try out.append_bytes(allocator, "tool-npm-");
+        try out.append_bytes(allocator, os);
+        try out.append_byte(allocator, cast<u8>(45));
+        try out.append_bytes(allocator, arch);
+        try hash::sha256_hex_prefix(allocator, url_hint, 16, out);
+    }
     let kind = archive::detect_archive_kind(url_hint, tool.archive);
     if tool.extract == manifest::ExtractMode::All and kind == archive::ArchiveKind::Tar {
         try out.append_bytes(allocator, "tool-all-");
@@ -325,7 +332,7 @@ pub fn format_tool_store_key(
     while tool.bins.at(bi) |bspec| {
         var entry = string::new(allocator);
         errdefer entry.deinit(allocator);
-        if kind == archive::ArchiveKind::RawBinary
+        if !tool.has_npm and kind == archive::ArchiveKind::RawBinary
             or kind == archive::ArchiveKind::SingleGz
             or kind == archive::ArchiveKind::SingleZst {
             let db = bspec.dest.as_bytes();

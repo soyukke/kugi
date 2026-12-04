@@ -162,3 +162,34 @@ See [AGENTS.md](AGENTS.md) for contributor guidelines.
 ## License
 
 [MIT](LICENSE)
+
+### npm CLIs
+
+```toml
+[tools.prettier]
+npm = "prettier"
+version = "3.6.2"
+bin = ["prettier"]
+
+[tools.playwright]
+npm = "playwright"
+version = "1.56.1"
+bin = ["playwright"]
+```
+
+Use Node.js 18+ and npm 9+ (managed by kugi or available on PATH).
+Run `kugi lock` and `kugi sync`. Scoped package names and `bin = ["command:alias"]`
+are supported. Dependencies are installed together in the shared store; their npm
+lockfile and SHA-256 digest are recorded in `kugi.lock`. Sync uses `npm ci` and
+verifies package integrity. Registry dependencies must provide integrity hashes.
+
+Lifecycle scripts are disabled by default. Set `allow_scripts = true` only when
+needed; browser downloads and other files created outside the store remain the
+package's responsibility. An optional `registry = "https://registry.npmjs.org"`
+selects the registry. npm sources require an exact version and store mode;
+archive options, inline `sha256`, and bootstrap mode are rejected.
+
+Managed Node/npm tools in the same manifest take precedence over PATH and are
+prepared first. Runtime configuration or Node version changes require a fresh lock.
+A filtered npm lock also prepares its managed runtime providers. npm locking
+supports the host target only; generate each platform's lock on that platform.

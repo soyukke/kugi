@@ -12,6 +12,8 @@ fi
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+cp store_publish.tla fetch_transport.tla link_guard.tla *_properties.tla "$work/"
+cd "$work"
 
 verify_invariants() {
     local mod="$1"

@@ -1,4 +1,5 @@
 import kugi::bytes;
+import kugi::hash;
 import kugi::lockfile;
 import kugi::manifest;
 import kugi::store;
@@ -82,6 +83,21 @@ pub fn resolve_tool_lock(
     let matched = lockfile::lookup_target(allocator, lf, tname, tver, tkb, out_url, out_sha) catch return Error::OutOfMemory;
     if !matched {
         return false;
+    }
+    if tool.has_npm {
+        var valid_payload = false;
+        if lf.tools.at(tname) |entry| {
+            if entry.targets.at(tkb) |target| {
+                let raw = target.npm_lock.as_bytes();
+                var digest = string::new(allocator);
+                defer digest.deinit(allocator);
+                hash::sha256_hex(allocator, raw, &var digest) catch return Error::OutOfMemory;
+                let actual = digest.as_bytes();
+                let expected = out_sha.as_bytes();
+                valid_payload = mem::len(raw) > 0 and hash::equal_digest(actual, expected);
+            }
+        }
+        if !valid_payload { return false; }
     }
     var expected_url = string::new(allocator);
     defer expected_url.deinit(allocator);

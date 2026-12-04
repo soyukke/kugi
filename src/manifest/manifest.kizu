@@ -1,4 +1,5 @@
 import kugi::bytes;
+import kugi::hash;
 import std::array;
 import std::fmt;
 import std::map;
@@ -44,6 +45,15 @@ pub fn (self: BinSpec) deinit(allocator: Allocator) -> void {
 pub struct ToolSpec {
     pub name: string::String,
     pub version: string::String,
+    pub declaration: string::String,
+    pub npm_runtime: string::String,
+    pub has_npm: bool,
+    pub npm: string::String,
+    pub has_registry: bool,
+    pub registry: string::String,
+    pub has_allow_scripts: bool,
+    pub allow_scripts: bool,
+    pub has_archive_options: bool,
     pub has_url: bool,
     pub url: string::String,
     pub has_github: bool,
@@ -67,6 +77,10 @@ pub struct ToolSpec {
 pub fn (self: ToolSpec) deinit(allocator: Allocator) -> void {
     self.name.deinit(allocator);
     self.version.deinit(allocator);
+    self.declaration.deinit(allocator);
+    self.npm_runtime.deinit(allocator);
+    self.npm.deinit(allocator);
+    self.registry.deinit(allocator);
     self.url.deinit(allocator);
     self.github.deinit(allocator);
     self.asset.deinit(allocator);
@@ -193,6 +207,15 @@ fn new_tool_spec(allocator: Allocator, name: []u8) -> Error!ToolSpec {
     return ToolSpec {
         name: move owned_name,
         version: string::new(allocator),
+        declaration: string::new(allocator),
+        npm_runtime: string::new(allocator),
+        has_npm: false,
+        npm: string::new(allocator),
+        has_registry: false,
+        registry: string::new(allocator),
+        has_allow_scripts: false,
+        allow_scripts: false,
+        has_archive_options: false,
         has_url: false,
         url: string::new(allocator),
         has_github: false,
@@ -781,6 +804,27 @@ fn validate_asset(
     return;
 }
 
+fn valid_npm_version(ver: []u8) -> bool {
+    var dots = 0;
+    var digits = 0;
+    var i = 0;
+    while i < mem::len(ver) {
+        let b = ver[i];
+        if b >= cast<u8>(48) and b <= cast<u8>(57) {
+            digits = digits + 1;
+        } else if b == cast<u8>(46) and digits > 0 and dots < 2 {
+            dots = dots + 1;
+            digits = 0;
+        } else if (b == cast<u8>(45) or b == cast<u8>(43)) and dots == 2 and digits > 0 {
+            return valid_tool_name(ver[i + 1..mem::len(ver)]);
+        } else {
+            return false;
+        }
+        i = i + 1;
+    }
+    return dots == 2 and digits > 0;
+}
+
 fn validate_tool(
     allocator: Allocator,
     tool: &ToolSpec,
@@ -793,6 +837,35 @@ fn validate_tool(
     }
     if mem::equal_bytes(ver, "latest") {
         set_diag(allocator, diag, 0, "tool version must be pinned ('latest' is not allowed)");
+        return Error::Validation;
+    }
+    if tool.has_npm {
+        let pkg = tool.npm.as_bytes();
+        let valid_pkg = if mem::starts_with(pkg, "@") { valid_github_repo(pkg[1..mem::len(pkg)]) } else { valid_tool_name(pkg) };
+        if !valid_pkg or !valid_npm_version(ver) or tool.has_url or tool.has_github or tool.has_asset or tool.has_tag or tool.has_install_dir or tool.has_sha256 or tool.has_archive_options or tool.mode != InstallMode::Store or tool.bins.len() == 0 {
+            set_diag(allocator, diag, 0, "npm requires a package name, exact version, bin names, and store mode without archive options");
+            return Error::Validation;
+        }
+        if tool.has_registry {
+            let registry = tool.registry.as_bytes();
+            if !mem::starts_with(registry, "https:") and !mem::starts_with(registry, "http:") {
+                set_diag(allocator, diag, 0, "npm registry must use HTTP or HTTPS");
+                return Error::Validation;
+            }
+        }
+        var bi = 0;
+        while tool.bins.at(bi) |bin| {
+            let src = bin.source.as_bytes();
+            if !bytes::is_safe_name(src) {
+                set_diag(allocator, diag, 0, "npm bin source must be a command name");
+                return Error::Validation;
+            }
+            bi = bi + 1;
+        }
+        return;
+    }
+    if tool.has_registry or tool.has_allow_scripts {
+        set_diag(allocator, diag, 0, "registry and allow_scripts require npm");
         return Error::Validation;
     }
     if tool.has_url and tool.has_github {
@@ -1192,6 +1265,27 @@ fn parse_tool_field(
 ) -> Error!void {
     let key = key_str.as_bytes();
     let field_line = cur.line;
+    if mem::equal_bytes(key, "npm") {
+        if tool.has_npm { return Error::Validation; }
+        try parse_quoted_string(allocator, cur, &var tool.npm, diag);
+        tool.has_npm = true;
+        return;
+    }
+    if mem::equal_bytes(key, "registry") {
+        if tool.has_registry { return Error::Validation; }
+        try parse_quoted_string(allocator, cur, &var tool.registry, diag);
+        tool.has_registry = true;
+        return;
+    }
+    if mem::equal_bytes(key, "allow_scripts") {
+        if tool.has_allow_scripts { return Error::Validation; }
+        tool.allow_scripts = try parse_bool(allocator, cur, diag);
+        tool.has_allow_scripts = true;
+        return;
+    }
+    if mem::equal_bytes(key, "extract") or mem::equal_bytes(key, "archive") or mem::equal_bytes(key, "os_map") or mem::equal_bytes(key, "arch_map") {
+        tool.has_archive_options = true;
+    }
     if mem::equal_bytes(key, "version") {
         if tool.version.len() > 0 {
             set_diag(allocator, diag, field_line, "duplicate 'version' field");
@@ -1712,7 +1806,11 @@ pub fn parse(
             try skip_line_tail(allocator, &var cur, diag);
         } else if section == SectionKind::Tool {
             if manifest.tools.at_mut(current_tool) |tool| {
+                let value_start = cur.pos;
                 try parse_tool_field(allocator, &var cur, &key, tool, diag);
+                tool.declaration.append_bytes(allocator, key_bytes) catch return Error::OutOfMemory;
+                tool.declaration.append_bytes(allocator, cur.input[value_start..cur.pos]) catch return Error::OutOfMemory;
+                tool.declaration.append_byte(allocator, cast<u8>(10)) catch return Error::OutOfMemory;
             } else {
                 set_diag(allocator, diag, cur.line, "internal tool section error");
                 return Error::Syntax;
@@ -1753,6 +1851,32 @@ pub fn parse(
     while manifest.wrappers.at(widx) |wrapper| {
         try validate_wrapper(allocator, wrapper, diag);
         widx = widx + 1;
+    }
+
+    var runtime_identity = string::new(allocator);
+    defer runtime_identity.deinit(allocator);
+    var ri = 0;
+    while manifest.tools.at(ri) |tool| {
+        if !tool.has_npm {
+            var provides_runtime = false;
+            var bi = 0;
+            while tool.bins.at(bi) |bin| {
+                let name = bin.dest.as_bytes();
+                if mem::equal_bytes(name, "node") or mem::equal_bytes(name, "npm") { provides_runtime = true; }
+                bi = bi + 1;
+            }
+            if provides_runtime {
+                let raw = tool.declaration.as_bytes();
+                hash::sha256_hex(allocator, raw, &var runtime_identity) catch return Error::OutOfMemory;
+            }
+        }
+        ri = ri + 1;
+    }
+    let runtime_bytes = runtime_identity.as_bytes();
+    var ni = 0;
+    while manifest.tools.at_mut(ni) |tool| {
+        if tool.has_npm { tool.npm_runtime.append_bytes(allocator, runtime_bytes) catch return Error::OutOfMemory; }
+        ni = ni + 1;
     }
 
     return move manifest;
@@ -1889,6 +2013,23 @@ pub fn resolve_tool_url(
     arch: []u8,
     out: &var string::String,
 ) -> mem::Error!void {
+    if tool.has_npm {
+        let pkg = tool.npm.as_bytes();
+        let ver = tool.version.as_bytes();
+        let registry = tool.registry.as_bytes();
+        try out.append_bytes(allocator, "npm:");
+        try out.append_bytes(allocator, pkg);
+        try out.append_byte(allocator, cast<u8>(64));
+        try out.append_bytes(allocator, ver);
+        try out.append_byte(allocator, cast<u8>(10));
+        try out.append_bytes(allocator, registry);
+        try out.append_byte(allocator, cast<u8>(10));
+        try out.append_bytes(allocator, if tool.allow_scripts { "scripts" } else { "ignore-scripts" });
+        let runtime = tool.npm_runtime.as_bytes();
+        try out.append_byte(allocator, cast<u8>(10));
+        try out.append_bytes(allocator, runtime);
+        return;
+    }
     let ver = tool.version.as_bytes();
     let url = tool.url.as_bytes();
     let gh = tool.github.as_bytes();
@@ -2503,4 +2644,38 @@ test "parse gz zst archive modes and expand bin source templates" {
         bad.deinit(allocator);
         testing::fail("unsupported archive mode must be rejected");
     } else |_| {}
+}
+
+test "npm scoped source defaults to disabled lifecycle scripts" {
+    let allocator = mem::page_allocator();
+    let doc =
+        \\[tools.formatter]
+        \\npm = "@mock/cli"
+        \\version = "1.2.3"
+        \\bin = ["format:fmt"]
+    ;
+    var diag = string::new(allocator);
+    defer diag.deinit(allocator);
+    if parse(allocator, doc, &var diag) |m| {
+        defer m.deinit(allocator);
+        if m.tools.at(0) |tool| {
+            testing::expect(tool.has_npm);
+            testing::expect(!tool.allow_scripts);
+            testing::expect(tool.mode == InstallMode::Store);
+            if tool.bins.at(0) |bin| {
+                let name = bin.dest.as_bytes();
+                testing::expect(mem::equal_bytes(name, "fmt"));
+            } else { testing::fail("missing npm bin"); }
+        } else { testing::fail("missing npm tool"); }
+    } else |_| { testing::fail("valid npm manifest rejected"); }
+}
+
+test "npm versions require exact semantic versions" {
+    testing::expect(valid_npm_version("1.2.3"));
+    testing::expect(valid_npm_version("1.2.3-beta.1"));
+    testing::expect(!valid_npm_version("latest"));
+    testing::expect(!valid_npm_version("^1.2.3"));
+    testing::expect(!valid_npm_version("1.2"));
+    testing::expect(!valid_npm_version("file:package"));
+    testing::expect(!valid_npm_version("1.2.3;command"));
 }
