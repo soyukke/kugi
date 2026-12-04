@@ -70,7 +70,14 @@ thread = threading.Thread(target=server.serve_forever, daemon=True)
 thread.start()
 try:
     with tempfile.TemporaryDirectory(prefix='kugi-npm-test-') as tmp:
-        root = Path(tmp)
+        root = Path(tmp).resolve()
+        if '--symlink-home' in sys.argv[2:]:
+            physical = root / 'physical'
+            physical.mkdir()
+            alias = root / 'alias'
+            alias.symlink_to(physical, target_is_directory=True)
+            root = alias
+            assert root != root.resolve()
         env = dict(os.environ, KUGI_HOME=str(root / 'home'), npm_config_fetch_retries="0", npm_config_cache=str(root / 'cache'), npm_config_userconfig=os.devnull, npm_config_globalconfig=str(root / "empty-global-config"), npm_config_registry=registry)
         work = root / 'work'
         work.mkdir()
@@ -90,6 +97,10 @@ try:
         entries = list((root / 'home/store').glob('tool-npm-*'))
         assert len(entries) == 1
         entry = entries[0]
+        launcher = (entry / 'bin/format').read_text()
+        assert "exec \"$base\"/'node_modules/@mock/cli/cli.js'" in launcher, launcher
+        assert str(root) not in launcher and str(root.resolve()) not in launcher, launcher
+        assert not list((root / 'home/tmp').glob('final-*'))
         assert not (entry / 'node_modules/@mock/cli/installed').exists()
         assert subprocess.check_output([str(entry / 'bin/format'), 'direct'], env=env, text=True).strip() == 'dependency relative direct'
         other = root / 'other'

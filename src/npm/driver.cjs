@@ -49,15 +49,18 @@ if (mode === 'lock') {
   fs.writeFileSync(path.join(location, 'package-lock.json'), JSON.stringify(lock));
   npm(location, ['ci']);
   fs.mkdirSync(path.join(location, 'bin'));
-  const packageRoot = path.join(location, 'node_modules', pkg);
+  const stagingRoot = fs.realpathSync(location);
+  const packageRoot = fs.realpathSync(path.join(stagingRoot, 'node_modules', pkg));
+  if (!packageRoot.startsWith(stagingRoot + path.sep)) throw new Error('npm package escapes staging root');
   const manifest = JSON.parse(fs.readFileSync(path.join(packageRoot, 'package.json')));
   const commands = typeof manifest.bin === 'string' ? {[pkg.split('/').pop()]: manifest.bin} : manifest.bin;
   for (const mapping of mappings) {
     const [source, dest] = mapping.split(':');
     if (!commands || !Object.hasOwn(commands, source)) throw new Error('missing npm bin: ' + source);
     const target = fs.realpathSync(path.resolve(packageRoot, commands[source]));
-    if (!target.startsWith(fs.realpathSync(packageRoot) + path.sep)) throw new Error('npm bin escapes package');
-    const relative = path.relative(location, target);
+    if (!target.startsWith(packageRoot + path.sep)) throw new Error('npm bin escapes package');
+    const relative = path.relative(stagingRoot, target);
+    if (!relative || path.isAbsolute(relative) || relative.split(path.sep).includes('..')) throw new Error('npm bin escapes staging root');
     const launcher = '#!/bin/sh\n' + (runtimePrefix ? 'export PATH=' + quote(runtimePrefix) + '"$PATH"\n' : '') + 'self=$0\nwhile [ -L "$self" ]; do\n link=$(readlink "$self") || exit 1\n case "$link" in /*) self=$link;; *) self=$(dirname "$self")/$link;; esac\ndone\nbase=$(CDPATH= cd -- "$(dirname -- "$self")/.." && pwd) || exit 1\nexec "$base"/' + quote(relative) + ' "$@"\n';
     fs.writeFileSync(path.join(location, 'bin', dest), launcher, {mode: 0o755});
   }

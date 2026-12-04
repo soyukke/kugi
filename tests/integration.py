@@ -1872,6 +1872,7 @@ LIB_PATHS = "{{manifest_dir}}/lib:{{manifest_dir}}/ext"
         assert_eq(0, reg.count("/downloads/tmpl-bundle-1.2.3.tar.gz"), "expanded template and literal bin must share store entry")
 
     srv.shutdown()
+    subprocess.run([sys.executable, os.path.join(os.path.dirname(__file__), "npm_integration.py"), kugi_bin, "--symlink-home"], check=True)
     elapsed = time.monotonic() - t0
     print(f"integration: ok ({elapsed:.2f}s)")
 
