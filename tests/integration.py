@@ -350,7 +350,7 @@ def main():
         # 1. Version & CLI exit codes
         r = run_kugi(kugi_bin, ["--version"], base_env)
         assert_eq(0, r.returncode, "version rc")
-        assert_eq("0.1.0", r.stdout.strip(), "version output")
+        assert_eq("0.2.0", r.stdout.strip(), "version output")
 
         r = run_kugi(kugi_bin, ["unknown-cmd"], base_env)
         assert_eq(2, r.returncode, "unknown cmd exit code 2")

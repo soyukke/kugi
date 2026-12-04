@@ -586,7 +586,7 @@ fn download_via_curl(
     try append_arg(allocator, &var args, "--connect-timeout");
     try append_arg(allocator, &var args, "30");
     try append_arg(allocator, &var args, "--user-agent");
-    try append_arg(allocator, &var args, "kugi/0.1.0");
+    try append_arg(allocator, &var args, "kugi/0.2.0");
     if mem::len(ca_file) > 0 {
         try append_arg(allocator, &var args, "--cacert");
         try append_arg(allocator, &var args, ca_file);
@@ -650,7 +650,7 @@ pub fn download_to_file(
 
     var headers = http::headers_new(allocator);
     defer headers.deinit(allocator);
-    headers.add(allocator, "User-Agent", "kugi/0.1.0") catch return Error::OutOfMemory;
+    headers.add(allocator, "User-Agent", "kugi/0.2.0") catch return Error::OutOfMemory;
     headers.add(allocator, "Accept", "*/*") catch return Error::OutOfMemory;
 
     var hops = 0;
